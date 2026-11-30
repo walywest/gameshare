@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Drive the homelab's NixOS unit from a terminal. Stdlib only.
+In the devenv shell it's the `nixosctl` command.
 
-  python nixosctl.py status
-  python nixosctl.py cat configuration.nix > configuration.nix
-  python nixosctl.py put configuration.nix ./configuration.nix
-  python nixosctl.py rebuild dry-build --follow
-  python nixosctl.py rebuild switch --follow     # then: confirm
-  python nixosctl.py gens | rollback | gc --older-than 14 | run journalctl -n 50
+  nixosctl unlock                       # asks for the root password, keeps a session token
+  nixosctl status
+  nixosctl cat configuration.nix > configuration.nix
+  nixosctl put configuration.nix ./configuration.nix
+  nixosctl rebuild dry-build --follow
+  nixosctl rebuild switch --follow      # then: nixosctl confirm
+  nixosctl gens | rollback | gc --older-than 14 | run journalctl -n 50
 
-The root password is read from ~/.config/myhomelab/root-password (keep it
-chmod 600), or asked for when that file is missing. It only travels to the
-unit to unlock a session; the session token is cached in
-~/.cache/myhomelab/nixos-token. Server: $MYHOMELAB_URL (default
-http://192.168.1.11:8080).
+`unlock` asks for the password without echoing it and sends it once, to
+unlock a session. Only the session token is kept, in
+~/.cache/myhomelab/nixos-token (30 min idle, 12 h at most). A password file,
+~/.config/myhomelab/root-password, is read if it exists; the owner chose not
+to keep one. Server: $MYHOMELAB_URL (default http://192.168.1.11:8080).
 """
 from __future__ import annotations
 
@@ -57,7 +59,7 @@ def _password() -> str:
         return PASSWORD_FILE.read_text().rstrip("\n")
     except FileNotFoundError:
         if not sys.stdin.isatty():
-            raise Failed(f"no password: put it in {PASSWORD_FILE} (chmod 600)")
+            raise Failed("locked: run `nixosctl unlock` in a terminal (it asks for the root password)")
         return getpass.getpass("root password: ")
 
 

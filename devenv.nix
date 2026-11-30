@@ -92,6 +92,13 @@ in
     exec "$bin" "$@"
   '';
 
+  # Client for the homelab's NixOS unit: nixosctl unlock | status | rebuild switch --follow | confirm ...
+  # It asks for the root password itself and keeps only a session token (~/.cache/myhomelab).
+  # Server: $MYHOMELAB_URL, default http://192.168.1.11:8080.
+  scripts.nixosctl.exec = ''
+    exec python "$DEVENV_ROOT/modules/nixos/nixosctl.py" "$@"
+  '';
+
   scripts.lan-ip.exec = ''
     ip -4 -o addr show scope global | awk '{print $2": http://"substr($4,1,index($4,"/")-1)":'"$SERVE_PORT"'"}'
   '';

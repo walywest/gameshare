@@ -87,7 +87,8 @@ Git auth comes from `GIT_PASS` in `.env` (repo root or `server/`), fed through a
 
 The owner wants agents to manage the box's NixOS through this unit, so this is how you change the server's OS.
 
-- **Access:** `python modules/nixos/nixosctl.py ...` from the repo. It reads the root password from `~/.config/myhomelab/root-password` on the WSL machine (the owner writes it there; keep it chmod 600). Never print it, never put it on a command line, in a commit, in the server's `.env` or in chat. If the file is missing, ask the owner to create it rather than asking for the password.
+- **Access:** `nixosctl ...` in the devenv shell (or `python modules/nixos/nixosctl.py ...`). The owner chose **not to store the root password anywhere**: when it says "locked", ask the owner to run `nixosctl unlock` in their own terminal. That leaves only a session token in `~/.cache/myhomelab/nixos-token` (30 min idle, 12 h at most), which `nixosctl` then uses. Never ask for the password in chat, and never create or read a password file.
+- Pushing changes under `modules/nixos/` restarts the unit, which ends every session: push before the owner unlocks, or once the NixOS work is done.
 - **Workflow for a config change:**
   1. `cat <file>` it to a local scratch copy, edit that, then `diff <file> <copy>` to check the change.
   2. `put <file> <copy>`: the unit checks it parses and keeps the previous version (`backups`, `restore`).
@@ -111,7 +112,7 @@ The owner wants agents to manage the box's NixOS through this unit, so this is h
 6. **Commit and push only when the owner asks.** Pushing `main` is what deploys, once someone presses `U`.
 7. Don't `pkill -f <pattern>` from a shell whose own command line contains the pattern, because it kills itself. Use `pgrep -x` or a PID.
 8. `FitFast-Downloader/` in the repo root is an untracked copy the owner made. Never commit or delete it.
-9. **The root password is never stored on the server or in the repo, and never printed.** The NixOS unit holds it in memory per session only; agents read it from `~/.config/myhomelab/root-password`. Root never runs a file the homelab user can still write (see "NixOS unit").
+9. **The root password is never stored on the server or in the repo, and never printed.** The NixOS unit holds it in memory per session only; the owner unlocks with `nixosctl unlock` and agents use the session token. Root never runs a file the homelab user can still write (see "NixOS unit").
 10. **Never confirm an activation you haven't verified.** The auto-rollback is the only safety net for a box nobody is sitting at.
 
 ## Testing
@@ -155,5 +156,5 @@ That's how the first homelab rollout was verified (2026-11-10).
 - BuzzHeavier was verified live on 2026-11-20 against a SteamRIP file (bzzhr.to/ijvxifbx5sgh): the fast path and the Camoufox fallback both resolve it, and a run through the page checked it, downloaded at ~2.2 MB/s over 8 connections, and resumed after a pause and after a server restart. That test download was removed before it finished.
 - Transfer tracking must never sit on the copy path: `/dl` relies on sendfile, so progress is read from the file offset, not by wrapping the writer.
 - The box is NixOS (26.11, host `dumbledoor`) with a **flake** config in `/etc/nixos`, so `nixos-rebuild` uses the flake and "update" means `nix flake update`. Camoufox runs on it: a DataNodes resolve, which needs the browser, worked there on 2026-11-30 (38 s).
-- The NixOS unit was deployed 2026-11-30 and answers on `/svc/nixos/`; it has not been unlocked by an agent yet (that needs `~/.config/myhomelab/root-password` on the WSL machine).
+- The NixOS unit was deployed 2026-11-30 and answers on `/svc/nixos/`; it has not been used by an agent yet (that needs the owner to run `nixosctl unlock`).
 - Ideas that weren't asked for: a gs FitFast pane (the owner chose the page instead), and auth for any internet exposure (the owner said LAN only "for now").

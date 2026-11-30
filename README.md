@@ -104,7 +104,7 @@ The server serves a page at `http://<server>:8080/` that brings everything toget
   - **Generations**: switch to any of them, roll back to the previous one, delete old ones; the running, booted and next-boot ones can't be deleted. **Collect garbage** (optionally deleting generations older than N days first) and **Optimise the store**.
   - **Root console**: run any command as root and see its output.
   - Everything that takes time runs as a root systemd unit, so a homelab restart or a closed page doesn't cut a rebuild off halfway. Its log stays under **Jobs**.
-  - The same API is scriptable with `modules/nixos/nixosctl.py` (`status`, `cat`, `put`, `rebuild switch --follow`, `confirm`, `gens`, `gc`, `run`...). It reads the root password from `~/.config/myhomelab/root-password` (chmod 600) or asks for it.
+  - The same API is scriptable with `nixosctl` in the devenv shell (`unlock`, `status`, `cat`, `put`, `rebuild switch --follow`, `confirm`, `gens`, `gc`, `run`...). `nixosctl unlock` asks for the root password without showing it and keeps only a session token in `~/.cache/myhomelab/nixos-token`; the password isn't stored anywhere.
   - The homelab itself still has no login: anyone on the LAN can open the page, but nothing past the status without the root password. The password crosses the LAN in plain HTTP when you unlock, like everything else here, so keep the homelab off the internet.
 
 ### Declaring services
