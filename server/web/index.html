@@ -79,6 +79,17 @@ a.btn { display: inline-block; font-size: 13px; padding: 3px 9px; border-radius:
 button.danger { color: var(--bad); border-color: var(--bad); }
 section.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
 h3 { font-size: 14px; margin: 16px 0 0; }
+.nx-files { display: grid; grid-template-columns: 230px 1fr; gap: 12px; margin-top: 10px; }
+.nx-list { max-height: 520px; overflow: auto; border: 1px solid var(--border); border-radius: 7px; font-size: 13px; }
+.nx-list a { display: block; padding: 5px 8px; color: var(--text); text-decoration: none; overflow-wrap: anywhere; cursor: pointer; }
+.nx-list a:hover { background: var(--code); }
+.nx-list a.on { background: var(--accent); color: var(--accent-text); }
+.nx-editor { min-width: 0; }
+#nx-text { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 460px; tab-size: 2; white-space: pre; }
+#nx-log, #nx-diff { max-height: 420px; }
+input[type=password] { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 8px; }
+select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 3px 6px; }
+@media (max-width: 720px) { .nx-files { grid-template-columns: 1fr; } .nx-list { max-height: 200px; } }
 @media (max-width: 560px) { table.list .opt { display: none; } }
 </style>
 </head>
@@ -149,6 +160,76 @@ h3 { font-size: 14px; margin: 16px 0 0; }
       <span class="meta" id="ff-speed"></span>
     </div>
     <div id="ff-games"></div>
+  </section>
+
+  <section id="nixos">
+    <h2>NixOS</h2>
+    <div class="meta" id="nx-facts">Checking…</div>
+    <div class="banner" id="nx-pending" hidden></div>
+    <div id="nx-lock" hidden>
+      <div class="row">
+        <input type="password" id="nx-pw" placeholder="Root password" autocomplete="current-password">
+        <button class="primary" id="nx-unlock">Unlock</button>
+      </div>
+      <div class="meta" style="margin-top:6px">The password unlocks a session: it stays in the NixOS unit's memory until you lock it or
+        leave it 30 minutes, and is never written anywhere.</div>
+    </div>
+    <div id="nx-main" hidden>
+      <div class="row" style="margin-top:6px"><span class="meta" id="nx-session">Unlocked.</span>
+        <button class="small" id="nx-lockbtn">Lock</button></div>
+      <div class="msg" id="nx-msg"></div>
+
+      <h3>Rebuild</h3>
+      <div class="row">
+        <button class="small" data-rb="dry-build" title="Evaluate and list what would be built">Dry build</button>
+        <button class="small" data-rb="build" title="Build it without activating">Build</button>
+        <button class="small" data-rb="test" title="Activate until the next boot">Test</button>
+        <button class="small primary" data-rb="switch" title="Activate and make it the boot default">Switch</button>
+        <button class="small" data-rb="boot" title="Make it the boot default without activating">Boot</button>
+        <label><input type="checkbox" id="nx-upgrade"> Upgrade channels too</label>
+        <button class="small" id="nx-update">Update channels</button>
+      </div>
+      <div class="meta" style="margin-top:6px">Switch and Test (and switching generation) roll back by themselves unless you press Keep it
+        within <span id="nx-confirm-s">3 minutes</span>, so a config that cuts the network puts itself back.</div>
+
+      <h3>Configuration</h3>
+      <div class="nx-files">
+        <div id="nx-filelist" class="nx-list"></div>
+        <div class="nx-editor">
+          <div class="row" style="margin-top:0"><b id="nx-path">Pick a file</b><span class="meta" id="nx-filestate"></span></div>
+          <textarea id="nx-text" spellcheck="false" disabled></textarea>
+          <div class="row">
+            <button class="small primary" id="nx-save" disabled>Save</button>
+            <button class="small" id="nx-revert" disabled>Undo changes</button>
+            <button class="small" id="nx-new">New file</button>
+            <button class="small danger" id="nx-del" disabled>Delete file</button>
+            <select id="nx-backups" hidden></select>
+            <button class="small" id="nx-restore" hidden>Restore that version</button>
+          </div>
+          <pre id="nx-diff" hidden></pre>
+        </div>
+      </div>
+
+      <h3>Generations</h3>
+      <div id="nx-gens"></div>
+      <div class="row">
+        <button class="small" id="nx-rollback">Roll back to the previous one</button>
+        <label>Older than <input type="number" id="nx-days" min="1" value="14"> days:</label>
+        <button class="small danger" id="nx-gc-old">Delete them and collect garbage</button>
+        <button class="small" id="nx-gc">Collect garbage only</button>
+        <button class="small" id="nx-optimise">Optimise the store</button>
+      </div>
+
+      <h3>Root console</h3>
+      <div class="row">
+        <input type="text" id="nx-cmd" placeholder="journalctl -u sshd -n 50 --no-pager" style="flex:1;min-width:200px">
+        <button class="small" id="nx-run">Run as root</button>
+      </div>
+
+      <h3>Jobs</h3>
+      <div id="nx-jobs"></div>
+      <pre id="nx-log" hidden></pre>
+    </div>
   </section>
 </main>
 <script>
@@ -803,10 +884,231 @@ function putSlice(url, blob, progress) {
 }
 
 // ── polling ──────────────────────────────────────────────────────────────────
+// ── NixOS ────────────────────────────────────────────────────────────────────
+// The unit gates itself: a session token from the root password, kept for
+// this tab only. The password itself goes to the unit once and isn't kept here.
+const NX = "/svc/nixos";
+let nxToken = (() => { try { return sessionStorage.getItem("nx-token") || ""; } catch { return ""; } })();
+let nxFacts = null, nxFile = null, nxSaved = "", nxFilesLoaded = false, nxLogJob = null, nxLogFrom = 0, nxBusy = false;
+const nxMsg = (t, err) => { $("nx-msg").textContent = t || ""; $("nx-msg").className = "msg" + (err ? " err" : ""); };
+function nxSetToken(t) {
+  nxToken = t || "";
+  try { t ? sessionStorage.setItem("nx-token", t) : sessionStorage.removeItem("nx-token"); } catch {}
+}
+async function nxApi(method, path, body) {
+  const opt = { method, headers: { "X-Nixos-Token": nxToken } };
+  if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  const r = await fetch(NX + path, opt);
+  let data = null;
+  try { data = await r.json(); } catch {}
+  if (r.status === 401 && path !== "/api/unlock") { nxSetToken(""); nxFilesLoaded = false; }
+  if (!r.ok) { const e = new Error((data && data.error) || r.statusText); e.status = r.status; e.data = data; throw e; }
+  return data;
+}
+
+async function loadNixos() {
+  let f;
+  try { f = await nxApi("GET", "/api/status"); }
+  catch (e) { $("nx-facts").textContent = "The NixOS unit isn't available: " + e.message; $("nx-lock").hidden = $("nx-main").hidden = true; nxBusy = false; return; }
+  nxFacts = f;
+  if (!f.nixos) { $("nx-facts").textContent = "This server isn't running NixOS, so there's nothing to manage here."; $("nx-lock").hidden = $("nx-main").hidden = true; return; }
+  const gen = f.generation === f.booted ? `generation ${f.generation}` : `generation ${f.generation} (booted ${f.booted})`;
+  $("nx-facts").textContent = `NixOS ${f.version} on ${f.hostname} · running ${gen} of ${f.generations}` +
+    (f.default !== f.generation ? ` · boots ${f.default} next` : "") +
+    ` · ${f.flake ? "flake" : "channels"} config in ${f.config_dir} · /nix ${bytes(f.nix_free)} free of ${bytes(f.nix_total)}`;
+  $("nx-update").textContent = f.flake ? "Update flake inputs" : "Update channels";
+  $("nx-confirm-s").textContent = f.confirm_s % 60 ? f.confirm_s + " seconds" : (f.confirm_s / 60) + " minutes";
+  const p = f.pending;
+  $("nx-pending").hidden = !p;
+  if (p) $("nx-pending").innerHTML = `<b>${esc(p.title)}</b> is active. It rolls back in <b>${p.seconds_left}s</b> unless you keep it.
+    <button class="small primary" data-keep="${esc(p.id)}">Keep it</button>`;
+  $("nx-lock").hidden = f.unlocked; $("nx-main").hidden = !f.unlocked;
+  nxBusy = !!p;
+  if (!f.unlocked) return;
+  if (!nxFilesLoaded) { nxFilesLoaded = true; loadNxFiles(); }
+  await Promise.all([loadNxGens(), loadNxJobs()]);
+}
+
+$("nx-unlock").onclick = async () => {
+  const pw = $("nx-pw").value;
+  if (!pw) return;
+  $("nx-unlock").disabled = true;
+  try { const r = await nxApi("POST", "/api/unlock", { password: pw }); nxSetToken(r.token); $("nx-pw").value = ""; nxMsg(""); }
+  catch (e) { banner(e.message, true); }
+  $("nx-unlock").disabled = false;
+  loadNixos();
+};
+$("nx-pw").addEventListener("keydown", e => { if (e.key === "Enter") $("nx-unlock").click(); });
+$("nx-lockbtn").onclick = async () => { try { await nxApi("POST", "/api/lock", {}); } catch {} nxSetToken(""); nxFilesLoaded = false; loadNixos(); };
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-keep]"); if (!b) return;
+  b.disabled = true;
+  try { await nxApi("POST", `/api/jobs/${b.dataset.keep}/confirm`, {}); banner("Kept. It stays the running system."); }
+  catch (err) { banner(err.message, true); }
+  loadNixos();
+});
+
+// Starting jobs. Whatever starts one shows its log below.
+async function nxStart(path, body, what) {
+  try { const j = await nxApi("POST", path, body || {}); nxMsg(`Started: ${j.title}.`); nxShowLog(j.id); }
+  catch (e) { nxMsg(e.message, true); }
+  loadNixos();
+}
+document.querySelectorAll("#nixos button[data-rb]").forEach(b => b.onclick = () => {
+  const action = b.dataset.rb, upgrade = $("nx-upgrade").checked;
+  if (["switch", "boot"].includes(action) && !confirm(`nixos-rebuild ${action}${upgrade ? " --upgrade" : ""}: build the configuration and make it the ${action === "switch" ? "running system and " : ""}boot default?` +
+    (action === "switch" ? "\n\nIt rolls back by itself unless you keep it." : ""))) return;
+  nxStart("/api/rebuild", { action, upgrade });
+});
+$("nx-update").onclick = () => nxStart("/api/update");
+$("nx-rollback").onclick = () => { if (confirm("Switch back to the previous generation? It rolls back again unless you keep it.")) nxStart("/api/rollback"); };
+$("nx-gc").onclick = () => nxStart("/api/gc", {});
+$("nx-optimise").onclick = () => nxStart("/api/optimise");
+$("nx-gc-old").onclick = () => {
+  const days = Number($("nx-days").value) || 0;
+  if (days < 1) return;
+  if (confirm(`Delete generations older than ${days} days and collect garbage? Deleted generations can't be booted or switched back to.`))
+    nxStart("/api/gc", { older_than_days: days });
+};
+$("nx-run").onclick = () => { const c = $("nx-cmd").value.trim(); if (c) nxStart("/api/run", { command: c }); };
+$("nx-cmd").addEventListener("keydown", e => { if (e.key === "Enter") $("nx-run").click(); });
+
+// Generations
+async function loadNxGens() {
+  let d;
+  try { d = await nxApi("GET", "/api/generations"); } catch { return; }
+  $("nx-gens").innerHTML = `<table class="list"><tr><th>Generation</th><th class="opt">Built</th><th>NixOS</th><th class="opt">Kernel</th><th></th></tr>${
+    d.generations.map(g => { const live = g.current || g.booted || g.default; return `<tr>
+      <td class="name"><b>${g.number}</b> ${g.current ? `<span class="badge s-ok">running</span>` : ""}
+        ${g.booted && !g.current ? `<span class="badge s-warn">booted</span>` : ""}${g.default && !g.current ? ` <span class="badge s-muted">boots next</span>` : ""}</td>
+      <td class="num opt">${new Date(g.date * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</td>
+      <td>${esc(g.version)}</td><td class="opt">${esc(g.kernel)}</td>
+      <td class="act">${g.current ? "" : `<button class="small" data-gen="${g.number}">Switch to</button> `}${live ? "" : `<button class="small danger" data-gendel="${g.number}">Delete</button>`}</td>
+    </tr>`; }).join("")}</table>`;
+}
+$("nx-gens").addEventListener("click", e => {
+  const s = e.target.closest("button[data-gen]"), d = e.target.closest("button[data-gendel]");
+  if (s && confirm(`Switch the running system to generation ${s.dataset.gen}? It rolls back unless you keep it.`))
+    nxStart("/api/generations/switch", { number: Number(s.dataset.gen) });
+  if (d && confirm(`Delete generation ${d.dataset.gendel}? It can't be booted or switched back to afterwards.`))
+    nxStart("/api/generations/delete", { numbers: [Number(d.dataset.gendel)] });
+});
+
+// Jobs and their logs
+const nxJobClass = { running: "s-warn", done: "s-ok", confirmed: "s-ok", failed: "s-bad", lost: "s-bad",
+  "awaiting confirmation": "s-warn", "rolling back": "s-bad", "rolled back": "s-bad" };
+async function loadNxJobs() {
+  let d;
+  try { d = await nxApi("GET", "/api/jobs"); } catch { return; }
+  const jobs = d.jobs.slice(0, 12);
+  if (jobs.some(j => j.state === "running")) nxBusy = true;
+  $("nx-jobs").innerHTML = jobs.length ? `<table class="list">${jobs.map(j => `<tr>
+      <td class="name"><a class="dir" data-job="${esc(j.id)}">${esc(j.title)}</a></td>
+      <td class="num opt">${new Date(j.started * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}</td>
+      <td class="num"><span class="badge ${nxJobClass[j.state] || "s-muted"}">${esc(j.state)}</span></td>
+      <td class="act">${j.state === "running" ? `<button class="small" data-cancel="${esc(j.id)}">Stop</button>` : ""}</td></tr>`).join("")}</table>`
+    : `<div class="empty">Nothing run yet.</div>`;
+  if (nxLogJob) nxPollLog();
+}
+$("nx-jobs").addEventListener("click", async e => {
+  const a = e.target.closest("[data-job]"); if (a) { nxShowLog(a.dataset.job); return; }
+  const c = e.target.closest("button[data-cancel]");
+  if (c && confirm("Stop this job? A rebuild stopped halfway leaves the old generation running.")) {
+    try { await nxApi("POST", `/api/jobs/${c.dataset.cancel}/cancel`, {}); } catch (err) { nxMsg(err.message, true); }
+    loadNxJobs();
+  }
+});
+function nxShowLog(id) { nxLogJob = id; nxLogFrom = 0; $("nx-log").textContent = ""; $("nx-log").hidden = false; nxPollLog(); }
+async function nxPollLog() {
+  const id = nxLogJob; if (!id) return;
+  let v;
+  try { v = await nxApi("GET", `/api/jobs/${id}?offset=${nxLogFrom}`); } catch { return; }
+  if (id !== nxLogJob) return;
+  const el = $("nx-log"), atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+  if (v.log_from < nxLogFrom || !nxLogFrom) el.textContent = `$ ${v.command}\n`;
+  el.textContent += v.log;
+  nxLogFrom = v.log_from + new TextEncoder().encode(v.log).length;
+  if (v.state !== "running") el.dataset.state = v.state;
+  if (atEnd) el.scrollTop = el.scrollHeight;
+}
+
+// Config files
+async function loadNxFiles() {
+  let d;
+  try { d = await nxApi("GET", "/api/files"); } catch (e) { $("nx-filelist").innerHTML = `<div class="msg err" style="padding:6px">${esc(e.message)}</div>`; return; }
+  $("nx-filelist").innerHTML = d.files.map(f => `<a data-file="${esc(f.path)}" class="${nxFile === f.path ? "on" : ""}">${esc(f.path)}</a>`).join("")
+    || `<div class="empty" style="padding:6px">No files.</div>`;
+}
+const nxDirty = () => nxFile !== null && $("nx-text").value !== nxSaved;
+function nxEditorState() {
+  $("nx-save").disabled = $("nx-revert").disabled = !nxDirty();
+  $("nx-del").disabled = nxFile === null || nxSaved === null;
+  $("nx-filestate").textContent = nxDirty() ? "· unsaved changes" : "";
+}
+async function nxOpen(path, isNew) {
+  if (nxDirty() && !confirm("Drop the unsaved changes?")) return;
+  nxFile = path; $("nx-path").textContent = path; $("nx-diff").hidden = true;
+  if (isNew) { nxSaved = null; $("nx-text").value = ""; }
+  else {
+    try { const f = await nxApi("GET", "/api/file?path=" + enc(path)); nxSaved = f.content; $("nx-text").value = f.content; }
+    catch (e) { nxMsg(e.message, true); return; }
+  }
+  $("nx-text").disabled = false;
+  nxEditorState(); loadNxFiles(); loadNxBackups();
+}
+async function loadNxBackups() {
+  if (nxFile === null) return;
+  let d;
+  try { d = await nxApi("GET", "/api/backups?path=" + enc(nxFile)); } catch { d = { backups: [] }; }
+  const sel = $("nx-backups");
+  sel.hidden = $("nx-restore").hidden = !d.backups.length;
+  sel.innerHTML = d.backups.map(b => `<option value="${esc(b.name)}">Earlier version: ${new Date(b.mtime * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "medium" })}</option>`).join("");
+}
+$("nx-filelist").addEventListener("click", e => { const a = e.target.closest("[data-file]"); if (a) nxOpen(a.dataset.file); });
+$("nx-text").addEventListener("input", nxEditorState);
+$("nx-text").addEventListener("keydown", e => {
+  if (e.key === "Tab") { e.preventDefault(); const t = e.target, s = t.selectionStart; t.setRangeText("  ", s, t.selectionEnd, "end"); nxEditorState(); }
+  if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); $("nx-save").click(); }
+});
+$("nx-revert").onclick = () => { $("nx-text").value = nxSaved || ""; nxEditorState(); };
+$("nx-new").onclick = () => {
+  const p = prompt("New file, relative to the config folder (e.g. modules/media.nix):");
+  if (p) nxOpen(p.trim().replace(/^\/+/, ""), true);
+};
+async function nxSave(force) {
+  try {
+    const r = await nxApi("POST", "/api/file", { path: nxFile, content: $("nx-text").value, force });
+    nxSaved = $("nx-text").value;
+    $("nx-diff").hidden = !r.diff; $("nx-diff").textContent = r.diff;
+    nxMsg(`Saved ${r.path}.` + (r.backup ? " The previous version is kept under Earlier version." : "") +
+      (r.warning ? " " + r.warning : "") + " Run a Dry build or Test to try it.", !!r.warning);
+    nxEditorState(); loadNxFiles(); loadNxBackups();
+  } catch (e) {
+    if (e.status === 422 && confirm(`It doesn't parse:\n\n${(e.data && e.data.detail) || ""}\n\nSave it anyway?`)) return nxSave(true);
+    nxMsg(e.status === 422 ? `Not saved: it doesn't parse.\n${(e.data && e.data.detail) || ""}` : e.message, true);
+  }
+}
+$("nx-save").onclick = () => { if (nxDirty()) nxSave(false); };
+$("nx-del").onclick = async () => {
+  if (!confirm(`Delete ${nxFile}? A copy is kept under Earlier version.`)) return;
+  try { await nxApi("POST", "/api/file/delete", { path: nxFile }); nxMsg(`Deleted ${nxFile}.`); nxFile = null; nxSaved = "";
+    $("nx-text").value = ""; $("nx-text").disabled = true; $("nx-path").textContent = "Pick a file"; nxEditorState(); loadNxFiles(); }
+  catch (e) { nxMsg(e.message, true); }
+};
+$("nx-restore").onclick = async () => {
+  const name = $("nx-backups").value;
+  if (!name || !confirm("Put that earlier version back? What's there now is kept as another earlier version.")) return;
+  try { const r = await nxApi("POST", "/api/restore", { path: nxFile, name, force: true }); nxMsg(`Restored ${r.path}.`);
+    nxSaved = $("nx-text").value; nxOpen(nxFile); }   // not dirty: reload without asking
+  catch (e) { nxMsg(e.message, true); }
+};
+window.addEventListener("beforeunload", e => { if (nxDirty()) { e.preventDefault(); e.returnValue = ""; } });
+
 async function loop() {
   // Storage first: the FitFast cards and the Files toolbar offer actions from it.
-  await Promise.all([loadServices(), loadTransfers(), loadStorage().then(() => Promise.all([loadFiles(), loadFitFast()]))]);
-  setTimeout(loop, ffBusy || openLogs.size || trActive || uploading ? 1000 : 5000);
+  await Promise.all([loadServices(), loadTransfers(), loadNixos(),
+    loadStorage().then(() => Promise.all([loadFiles(), loadFitFast()]))]);
+  setTimeout(loop, ffBusy || openLogs.size || trActive || uploading || nxBusy ? 1000 : 5000);
 }
 loop();
 </script>

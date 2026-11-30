@@ -25,6 +25,12 @@ modules/fitfast/   FitFast downloader (Python), imported with git subtree (histo
   app/web.py       HTTP API: /api/status, /api/downloads*, /api/jobs* (link grabber / check)
   app/tui.py       LEGACY Textual UI. Kept for reference; nothing runs it. Don't extend it
   tests/           unittest: manager (fake aria2 + resolver), hosts and link grabber (canned pages)
+modules/nixos/     NixOS admin unit (Python, stdlib only): the box's OS, gated by the root password
+  admin/root.py    run a command as root: su (root's password) or sudo, typed into a pty
+  admin/system.py  facts, /etc/nixos files (+ backups), generations, root jobs as systemd units, auto-rollback
+  admin/server.py  HTTP API on 127.0.0.1:8790 (/svc/nixos/), sessions, lockout, audit log
+  nixosctl.py      CLI client for the API: how an agent drives the box (see "NixOS unit" below)
+  tests/           unittest with fake su/sudo/systemd-run/profiles; nothing touches the real system
 homelab.json       desired state: which services run and how
 devenv.nix         ONE devenv for everything (Go server package, python venv, aria2, unar)
 ```
@@ -77,6 +83,24 @@ Git auth comes from `GIT_PASS` in `.env` (repo root or `server/`), fed through a
 - If the Camoufox browser is missing, it installs in the background on start (`BROWSER` status in `/api/status`). Fast resolving works without it.
 - `PYTHONUNBUFFERED=1` is set in `homelab.json`, so its logs reach the page live.
 
+## NixOS unit (`modules/nixos/`)
+
+The owner wants agents to manage the box's NixOS through this unit, so this is how you change the server's OS.
+
+- **Access:** `python modules/nixos/nixosctl.py ...` from the repo. It reads the root password from `~/.config/myhomelab/root-password` on the WSL machine (the owner writes it there; keep it chmod 600). Never print it, never put it on a command line, in a commit, in the server's `.env` or in chat. If the file is missing, ask the owner to create it rather than asking for the password.
+- **Workflow for a config change:**
+  1. `cat <file>` it to a local scratch copy, edit that, then `diff <file> <copy>` to check the change.
+  2. `put <file> <copy>`: the unit checks it parses and keeps the previous version (`backups`, `restore`).
+  3. `rebuild dry-build --follow` to evaluate it, then `rebuild test --follow` or `rebuild switch --follow`.
+  4. Verify before confirming: the homelab answers (`/api/version`), the services are `running`, and whatever the change was for works (use `run` for `systemctl status`, `journalctl -u ... -n 50 --no-pager`). Only then `confirm`. If anything's off, don't confirm: it rolls back by itself after 180 s, or `rollback` at once.
+- **Ask first** before deleting generations, `gc --all`, booting into a different generation, or anything that touches networking, users, SSH, the bootloader or disks. A wrong change there can lock the owner out of a box nobody is sitting at.
+- **How it works:**
+  - The unit runs as the homelab user. Root commands go through `su -l root -c` (root's password), or `sudo -S` when root has no password, typed into a pty (`root.py`). Echo is turned off and the password is masked out of any output.
+  - Jobs are transient root systemd units (`homelab-nixos-<id>`). Their scripts and logs live in `/var/lib/homelab-nixos/jobs`, which only root writes to: root copies each script in, so nothing root runs can be changed by the homelab user. Job metadata, `confirm/<id>`, backups and `audit.log` are in `<share>/.nixos-admin`.
+  - Auto-rollback: a successful activation arms `homelab-nixos-rollback-<id>`, a root timer that runs `<id>.undo.sh` after `CONFIRM_S` (180 s) unless `confirm/<id>` exists. Confirming needs no root: it only creates that file.
+  - Not NixOS (no `/etc/NIXOS`, no `/run/current-system/nixos-version`): the unit says so in its status and refuses actions, without failing.
+- Test it with `cd modules/nixos && python -m unittest discover tests`. To try the page against a fake NixOS, point the `NIXOS_ADMIN_*` variables (see `system.py`) at a temp config, profiles and fake `su`/`systemd-run`, as the tests do.
+
 ## Rules (each was learned the hard way)
 
 1. **The server must never die from a service or manifest problem.** If the new binary crashes at startup, the bash loop exits, and nobody is at the box to restart it. Fail soft and report on the page.
@@ -87,6 +111,8 @@ Git auth comes from `GIT_PASS` in `.env` (repo root or `server/`), fed through a
 6. **Commit and push only when the owner asks.** Pushing `main` is what deploys, once someone presses `U`.
 7. Don't `pkill -f <pattern>` from a shell whose own command line contains the pattern, because it kills itself. Use `pgrep -x` or a PID.
 8. `FitFast-Downloader/` in the repo root is an untracked copy the owner made. Never commit or delete it.
+9. **The root password is never stored on the server or in the repo, and never printed.** The NixOS unit holds it in memory per session only; agents read it from `~/.config/myhomelab/root-password`. Root never runs a file the homelab user can still write (see "NixOS unit").
+10. **Never confirm an activation you haven't verified.** The auto-rollback is the only safety net for a box nobody is sitting at.
 
 ## Testing
 
@@ -98,6 +124,7 @@ export PATH=$(dirname "$(grep -o '/nix/store/[^ "]*/bin/go' "$S" | head -1)"):$P
 (cd server && CGO_ENABLED=0 GOTOOLCHAIN=local go test ./...)   # ~10s; runs the test binary as fake services
 (cd client && CGO_ENABLED=0 GOTOOLCHAIN=local go test ./...)
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/fitfast && python -m unittest discover tests'
+devenv shell --no-tui --no-reload -- bash -c 'cd modules/nixos && python -m unittest discover tests'
 ```
 
 To try it live without touching port 8080:

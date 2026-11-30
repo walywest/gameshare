@@ -10,6 +10,16 @@
       "health": "/api/status",
       "busy": "/api/downloads/busy",
       "watch": ["modules/fitfast", "devenv.nix", "devenv.yaml", "devenv.lock"]
+    },
+    "nixos": {
+      "title": "NixOS admin",
+      "dir": "modules/nixos",
+      "run": ["python", "nixos_admin.py", "--host", "127.0.0.1", "--port", "8790"],
+      "env": { "NIXOS_ADMIN_STATE": "${ROOT}/.nixos-admin", "PYTHONUNBUFFERED": "1" },
+      "devenv": true,
+      "port": 8790,
+      "health": "/api/status",
+      "watch": ["modules/nixos"]
     }
   }
 }

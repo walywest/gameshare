@@ -1,0 +1,300 @@
+"""The NixOS unit against fakes: su/sudo that really prompt over a pty, a temp
+config folder, fake system profiles, and a systemd-run that runs jobs at once
+and records timers. Nothing here touches the real system."""
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from admin import root as R
+from admin import server as SV
+from admin import system as S
+
+
+def script(path: Path, body: str) -> Path:
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return path
+
+
+class FakeRoot:
+    """Runs commands as the test user, as if root."""
+
+    def __init__(self):
+        self.commands = []
+
+    def run(self, command, timeout=120.0):
+        self.commands.append(command)
+        r = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout + r.stderr
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        t = self.tmp
+        self.config, self.profiles, self.state, self.jobdir = t / "etc-nixos", t / "profiles", t / "state", t / "jobs"
+        self.bin = t / "bin"
+        for d in (self.config, self.profiles, self.state, self.bin):
+            d.mkdir()
+        # Three generations; 3 runs and is the boot default, 2 was booted.
+        self.store = t / "store"
+        for n, ver in ((1, "25.05.1"), (2, "25.11.1"), (3, "25.11.2")):
+            g = self.store / f"gen{n}"
+            (g / "kernel-modules/lib/modules/6.18.5").mkdir(parents=True)
+            (g / "nixos-version").write_text(ver)
+            (g / "bin").mkdir()
+            script(g / "bin/switch-to-configuration", f'echo "activated gen{n} ($1)" >> {t}/activations\n')
+            os.symlink(g, self.profiles / f"system-{n}-link")
+        os.symlink("system-3-link", self.profiles / "system")
+        self.current, self.booted = t / "current", t / "booted"
+        os.symlink(self.store / "gen3", self.current)
+        os.symlink(self.store / "gen2", self.booted)
+        # A systemd-run that runs the job now and records timers for later.
+        script(self.bin / "systemd-run", f'''
+log=""; timer=""; last=""
+for a in "$@"; do
+  case "$a" in StandardOutput=append:*) log="${{a#StandardOutput=append:}}";; --on-active=*) timer=1;; esac
+  last="$a"
+done
+if [ -n "$timer" ]; then echo "$last" >> {t}/timers; exit 0; fi
+sh "$last" >> "$log" 2>&1
+''')
+        script(self.bin / "nixos-rebuild", 'echo "nixos-rebuild $*"; [ -z "$FAIL_REBUILD" ]\n')
+        script(self.bin / "nix-env", f'echo "nix-env $*" >> {t}/activations\n')
+        script(self.bin / "nix-instantiate",
+               'if grep -q BROKEN "$2"; then echo "error: syntax error, unexpected end of file at $2:3:1" >&2; exit 1; fi\n')
+        patches = {"CONFIG": self.config, "PROFILES": self.profiles, "SYSTEM_PROFILE": self.profiles / "system",
+                   "CURRENT": self.current, "BOOTED": self.booted, "STATE": self.state,
+                   "JOBDIR": self.jobdir, "SYSTEMD_RUN": str(self.bin / "systemd-run"), "CONFIRM_S": 60}
+        for k, v in patches.items():
+            p = mock.patch.object(S, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        env = mock.patch.dict(os.environ, {"PATH": f"{self.bin}:{os.environ['PATH']}",
+                                           "NIXOS_ADMIN_NIX_INSTANTIATE": str(self.bin / "nix-instantiate")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.root = FakeRoot()
+
+    def fire_timers(self):
+        """What systemd would do when the rollback timers go off."""
+        for line in (self.tmp / "timers").read_text().splitlines():
+            subprocess.run(["sh", line])
+
+    def activations(self):
+        try:
+            return (self.tmp / "activations").read_text()
+        except FileNotFoundError:
+            return ""
+
+
+class RootRunner(unittest.TestCase):
+    """su and sudo really prompt over a terminal; the runner types the password."""
+
+    def setUp(self):
+        d = Path(tempfile.mkdtemp())
+        # su -l root -c CMD
+        su = script(d / "su", 'printf "Password: "; read pw\n'
+                              'if [ "$pw" = secret ]; then [ "$4" = "id -u" ] && { echo 0; exit 0; }; exec sh -c "$4"; fi\n'
+                              'echo "su: Authentication failure"; exit 1\n')
+        # sudo -S -k -p PROMPT -- /bin/sh -lc CMD: asks again after a wrong one.
+        sudo = script(d / "sudo", 'printf "Password: "; read pw\n'
+                                  'while [ "$pw" != userpw ]; do echo "Sorry, try again."; printf "Password: "; read pw; done\n'
+                                  '[ "$8" = "id -u" ] && { echo 0; exit 0; }; exec sh -c "$8"\n')
+        p = mock.patch.dict(os.environ, {"NIXOS_ADMIN_SU": str(su), "NIXOS_ADMIN_SUDO": str(sudo)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_su(self):
+        self.assertEqual(R.verify("secret"), "su")
+        code, out = R.run("su", "secret", "echo hello; echo oops >&2; exit 3")
+        self.assertEqual(code, 3)
+        self.assertIn("hello\n", out)
+        self.assertIn("oops", out)
+        self.assertNotIn("secret", out)       # the password isn't echoed back
+
+    def test_sudo_fallback_and_refusal(self):
+        self.assertEqual(R.verify("userpw"), "sudo")      # su refuses it, sudo takes it
+        t0 = time.time()
+        with self.assertRaises(R.AuthError):
+            R.verify("nope")
+        self.assertLess(time.time() - t0, 20)             # sudo asking again doesn't hang
+
+
+class Files(Base):
+    def test_paths_stay_inside(self):
+        os.symlink("/etc", self.config / "escape")
+        for bad in ("../x", "a/../../x", "", "escape/passwd"):
+            with self.assertRaises(S.ActionError, msg=bad):
+                S.safe_path(bad)
+        self.assertEqual(S.safe_path("/hosts/box.nix"), self.config / "hosts/box.nix")
+
+    def test_write_backs_up_and_keeps_mode(self):
+        f = self.config / "configuration.nix"
+        f.write_text("{ }\n")
+        f.chmod(0o640)
+        r = S.write_file("configuration.nix", "{ networking.hostName = \"box\"; }\n", self.root)
+        self.assertEqual(f.read_text(), "{ networking.hostName = \"box\"; }\n")
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o640)
+        self.assertIn("+{ networking.hostName", r["diff"])
+        self.assertEqual(S.read_backup("configuration.nix", r["backup"]), "{ }\n")
+        self.assertEqual([b["name"] for b in S.backups("configuration.nix")], [r["backup"]])
+
+    def test_syntax_check(self):
+        (self.config / "configuration.nix").write_text("{ }\n")
+        with self.assertRaises(S.ValidationError) as cm:
+            S.write_file("configuration.nix", "{ BROKEN\n", self.root)
+        self.assertIn("configuration.nix:3:1", str(cm.exception))   # the temp file's name is swapped out
+        self.assertEqual((self.config / "configuration.nix").read_text(), "{ }\n")
+        r = S.write_file("configuration.nix", "{ BROKEN\n", self.root, force=True)
+        self.assertIn("doesn't parse", r["warning"])
+
+    def test_new_file_and_delete(self):
+        S.write_file("modules/extra.nix", "{ }\n", self.root)
+        self.assertEqual([f["path"] for f in S.list_files(self.root)], ["modules/extra.nix"])
+        r = S.delete_file("modules/extra.nix", self.root)
+        self.assertFalse((self.config / "modules/extra.nix").exists())
+        self.assertEqual(S.read_backup("modules/extra.nix", r["backup"]), "{ }\n")
+
+
+class Generations(Base):
+    def test_listing(self):
+        gens = {g["number"]: g for g in S.generations()}
+        self.assertEqual(sorted(gens), [1, 2, 3])
+        self.assertTrue(gens[3]["current"] and gens[3]["default"] and not gens[3]["booted"])
+        self.assertTrue(gens[2]["booted"])
+        self.assertEqual((gens[1]["version"], gens[1]["kernel"]), ("25.05.1", "6.18.5"))
+        f = S.facts()
+        self.assertEqual((f["nixos"], f["generation"], f["booted"], f["default"]), (True, 3, 2, 3))
+
+    def test_delete_refuses_live_ones(self):
+        for n in (3, 2):
+            with self.assertRaises(S.ActionError):
+                S.delete_generations(self.root, numbers=[n])
+        S.delete_generations(self.root, numbers=[1])
+        self.assertIn("--delete-generations 1", self.root.commands[-1] + open(next(self.jobdir.glob("*.sh"))).read())
+
+
+class Activation(Base):
+    def test_switch_unconfirmed_rolls_back(self):
+        job = S.rebuild(self.root, "switch")
+        v = S.JOBS.view(job["id"])
+        self.assertEqual(v["state"], "awaiting confirmation")
+        self.assertIn("nixos-rebuild switch", v["log"])
+        self.assertIn("Auto-rollback armed", v["log"])
+        self.assertEqual(S.facts()["pending"]["id"], job["id"])
+        with self.assertRaises(S.ActionError):                 # one pending activation at a time
+            S.rebuild(self.root, "switch")
+        self.fire_timers()                                     # nobody confirmed
+        self.assertIn("--switch-generation 3", self.activations())
+        self.assertIn("activated gen3 (switch)", self.activations())
+        v = S.JOBS.view(job["id"])
+        self.assertEqual(v["state"], "rolled back")
+        self.assertIn("Not confirmed within 60s", v["log"])
+
+    def test_confirmed_switch_stays(self):
+        job = S.rebuild(self.root, "switch")
+        S.JOBS.confirm(job["id"])
+        self.assertEqual(S.JOBS.view(job["id"])["state"], "confirmed")
+        self.fire_timers()
+        self.assertEqual(self.activations(), "")               # the timer found the confirmation
+        self.assertIsNone(S.facts()["pending"])
+
+    def test_failed_rebuild_arms_nothing(self):
+        with mock.patch.dict(os.environ, {"FAIL_REBUILD": "1"}):
+            job = S.rebuild(self.root, "switch")
+        self.assertEqual(S.JOBS.view(job["id"])["state"], "failed")
+        self.assertFalse((self.tmp / "timers").exists())
+
+    def test_switch_generation_and_rollback(self):
+        job = S.rollback(self.root)                            # 3 -> 2
+        self.assertEqual(job["title"], "switch to generation 2")
+        self.assertIn("--switch-generation 2", self.activations())
+        S.JOBS.confirm(job["id"])
+        with self.assertRaises(S.ActionError):
+            S.switch_generation(self.root, 9)
+
+    def test_root_owns_what_root_runs(self):
+        job = S.rebuild(self.root, "build")
+        setup = self.root.commands[-1]
+        self.assertIn(f"install -m 700", setup)                # scripts copied in by root
+        self.assertNotIn(str(self.state), setup.split("systemd-run")[1])   # never run from the user's folder
+        self.assertEqual(S.JOBS.view(job["id"])["state"], "done")
+
+
+class Api(Base):
+    def setUp(self):
+        super().setUp()
+        d = self.tmp
+        su = script(d / "su", 'printf "Password: "; read pw\n'
+                              'if [ "$pw" = secret ]; then [ "$4" = "id -u" ] && { echo 0; exit 0; }; exec sh -c "$4"; fi\n'
+                              'echo "su: Authentication failure"; exit 1\n')
+        sudo = script(d / "sudo", 'printf "Password: "; read pw; echo "Sorry, try again."; printf "Password: "; read pw\n')
+        p = mock.patch.dict(os.environ, {"NIXOS_ADMIN_SU": str(su), "NIXOS_ADMIN_SUDO": str(sudo)})
+        p.start()
+        self.addCleanup(p.stop)
+        sessions = mock.patch.object(SV, "SESSIONS", SV.Sessions())
+        sessions.start()
+        self.addCleanup(sessions.stop)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), SV.Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.shutdown)
+        self.base = f"http://127.0.0.1:{self.httpd.server_port}"
+        (self.config / "configuration.nix").write_text("{ }\n")
+
+    def req(self, method, path, body=None, token=""):
+        r = urllib.request.Request(self.base + path, method=method,
+                                   data=json.dumps(body).encode() if body is not None else None,
+                                   headers={"Content-Type": "application/json", "X-Nixos-Token": token})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_locked_until_unlocked(self):
+        code, st = self.req("GET", "/api/status")
+        self.assertEqual((code, st["unlocked"], st["generation"]), (200, False, 3))
+        self.assertEqual(self.req("GET", "/api/files")[0], 401)
+        self.assertEqual(self.req("GET", "/api/file?path=configuration.nix")[0], 401)
+        with mock.patch.object(SV.time, "sleep"):
+            self.assertEqual(self.req("POST", "/api/unlock", {"password": "wrong"})[0], 403)
+        code, r = self.req("POST", "/api/unlock", {"password": "secret"})
+        self.assertEqual((code, r["method"]), (200, "su"))
+        tok = r["token"]
+        self.assertTrue(self.req("GET", "/api/status", token=tok)[1]["unlocked"])
+        code, f = self.req("GET", "/api/file?path=configuration.nix", token=tok)
+        self.assertEqual((code, f["content"]), (200, "{ }\n"))
+        code, r = self.req("POST", "/api/file", {"path": "configuration.nix", "content": "{ BROKEN\n"}, token=tok)
+        self.assertEqual(code, 422)
+        self.req("POST", "/api/lock", {}, token=tok)
+        self.assertEqual(self.req("GET", "/api/files", token=tok)[0], 401)
+
+    def test_lockout(self):
+        with mock.patch.object(SV.time, "sleep"):
+            codes = [self.req("POST", "/api/unlock", {"password": "wrong"})[0] for _ in range(6)]
+            self.assertEqual(codes, [403] * 5 + [429])
+            self.assertEqual(self.req("POST", "/api/unlock", {"password": "secret"})[0], 429)
+
+    def test_password_never_logged(self):
+        with mock.patch.object(SV.time, "sleep"):
+            self.req("POST", "/api/unlock", {"password": "wrong"})
+        tok = self.req("POST", "/api/unlock", {"password": "secret"})[1]["token"]
+        self.req("POST", "/api/run", {"command": "echo hi"}, token=tok)
+        audit = (self.state / "audit.log").read_text()
+        self.assertNotIn("secret", audit)
+        self.assertIn("run", audit)
+
+
+if __name__ == "__main__":
+    unittest.main()
