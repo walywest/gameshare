@@ -1,6 +1,6 @@
 # MyHomeLab
 
-Moves huge game files over the LAN with transfers that always resume, and runs the homelab's other services. A small Go server (`server/`) runs on the Linux laptop, and a terminal client (`client/`) runs in WSL. Both are set up with [devenv](https://devenv.sh), from one `devenv.nix` at the repo root.
+Moves huge game files over the LAN with transfers that always resume, and runs the homelab's other services. A small Go server (`server/`) runs on the Linux laptop, and a terminal client (`client/`) runs in WSL. Both are set up with [devenv](https://devenv.sh), from one `devenv.nix` at the repo root. With [direnv](https://direnv.net), run `direnv allow` once in the repo and the devenv shell loads by itself whenever you `cd` into it; otherwise use `devenv shell`.
 
 ## Usage
 

@@ -110,5 +110,6 @@ in
     echo "         the control page is http://<server>:$SERVE_PORT/"
     echo "gs       terminal client, built on first use (gs http://<server>:$SERVE_PORT)"
     echo "lan-ip   print this machine's URLs"
+    echo "nixosctl drive the server's NixOS (nixosctl unlock, then status, rebuild, gens...)"
   '';
 }
