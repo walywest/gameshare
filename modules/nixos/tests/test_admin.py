@@ -167,6 +167,33 @@ class Files(Base):
         self.assertEqual(S.read_backup("modules/extra.nix", r["backup"]), "{ }\n")
 
 
+class FlakeInAGitRepo(Base):
+    """A config in the owner's git repo, outside /etc/nixos (like ~/Desktop/nix-config)."""
+
+    def setUp(self):
+        super().setUp()
+        (self.config / "flake.nix").write_text("{ outputs = _: { }; }\n")
+        (self.config / "flake.lock").write_text("{}\n")
+        subprocess.run(["git", "init", "-q", str(self.config)], check=True)
+        subprocess.run(["git", "-C", str(self.config), "add", "-A"], check=True)
+
+    def test_new_files_are_tracked(self):
+        r = S.write_file("modules/new.nix", "{ }\n", self.root)
+        self.assertIsNone(r["warning"])
+        tracked = subprocess.run(["git", "-C", str(self.config), "ls-files"], capture_output=True, text=True).stdout
+        self.assertIn("modules/new.nix", tracked)
+
+    def test_rebuild_names_the_flake_and_keeps_the_lock_owner(self):
+        job = S.rebuild(self.root, "build")
+        v = S.JOBS.view(job["id"])
+        self.assertIn(f"--flake {self.config}#", v["log"])          # the fake nixos-rebuild echoes its args
+        self.assertIn("chown --reference=", v["command"])
+        self.assertEqual(v["state"], "done")
+        with mock.patch.dict(os.environ, {"FAIL_REBUILD": "1"}):
+            failed = S.rebuild(self.root, "build")
+        self.assertEqual(S.JOBS.view(failed["id"])["state"], "failed")   # the chown doesn't hide a failure
+
+
 class Generations(Base):
     def test_listing(self):
         gens = {g["number"]: g for g in S.generations()}

@@ -289,8 +289,32 @@ def write_file(rel: str, content: str, root: Root, force: bool = False) -> dict:
         tmp.unlink(missing_ok=True)
     if code != 0:
         raise ActionError(out.strip()[-400:] or "couldn't write it")
+    warnings = [f"saved although it doesn't parse: {err}"] if err else []
+    if old is None:
+        untracked = _git_track(path)
+        if untracked:
+            warnings.append(untracked)
     return {"path": rel, "backup": backup, "diff": diff(rel, old or "", content),
-            "warning": f"saved although it doesn't parse: {err}" if err else None}
+            "warning": "; ".join(warnings) or None}
+
+
+def _git_track(path: Path) -> str | None:
+    """A flake in a git repo only sees files git knows about, so a new file is
+    added with --intent-to-add (tracked, nothing staged). Runs as the unit's
+    user, who owns a config in a home folder. Returns a warning if that fails."""
+    try:
+        inside = subprocess.run(["git", "-C", str(CONFIG), "rev-parse", "--is-inside-work-tree"],
+                                capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None              # no git: nothing to track
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return None
+    r = subprocess.run(["git", "-C", str(CONFIG), "add", "--intent-to-add", "--", str(path.relative_to(CONFIG))],
+                       capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        return (f"new file isn't tracked by git, so the flake won't see it: run `git add -N {_rel(path)}` "
+                f"in {CONFIG} ({(r.stderr or r.stdout).strip()[:200]})")
+    return None
 
 
 def delete_file(rel: str, root: Root) -> dict:
@@ -509,11 +533,29 @@ def _activate(number: int | None) -> str:
             f" && {q(SYSTEM_PROFILE)}/bin/switch-to-configuration switch")
 
 
+def _flake() -> str:
+    """nixos-rebuild's --flake argument for the config folder, which needn't be
+    /etc/nixos (the only place nixos-rebuild looks by itself)."""
+    if not (CONFIG / "flake.nix").exists():
+        return ""
+    return f" --flake {q(str(CONFIG) + '#' + socket.gethostname())}"
+
+
+def _keep_lock_owner(cmd: str) -> str:
+    """Run cmd, then give flake.lock back to whoever owns the flake: Nix
+    rewrites it as root, which would leave a root-owned file in the owner's
+    repo. Keeps cmd's exit code."""
+    if not (CONFIG / "flake.nix").exists():
+        return cmd
+    return (f"{cmd}; rc=$?; chown --reference={q(CONFIG / 'flake.nix')} {q(CONFIG / 'flake.lock')}"
+            f" 2>/dev/null; exit $rc")
+
+
 def rebuild(root: Root, action: str, upgrade: bool = False) -> dict:
     require_nixos()
     if action not in REBUILD_ACTIONS:
         raise ActionError(f"action must be one of {', '.join(REBUILD_ACTIONS)}")
-    cmd = f"cd /tmp && nixos-rebuild {action}" + (" --upgrade" if upgrade else "")
+    cmd = _keep_lock_owner(f"cd /tmp && nixos-rebuild {action}{_flake()}" + (" --upgrade" if upgrade else ""))
     title = f"nixos-rebuild {action}" + (" --upgrade" if upgrade else "")
     prev = _current()
     if action == "switch":
@@ -528,7 +570,8 @@ def rebuild(root: Root, action: str, upgrade: bool = False) -> dict:
 def update(root: Root) -> dict:
     require_nixos()
     if (CONFIG / "flake.nix").exists():
-        return JOBS.start(root, "update", "nix flake update", f"cd {q(CONFIG)} && nix flake update")
+        return JOBS.start(root, "update", "nix flake update",
+                          _keep_lock_owner(f"cd {q(CONFIG)} && nix flake update"))
     return JOBS.start(root, "update", "nix-channel --update", "nix-channel --update")
 
 
