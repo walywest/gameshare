@@ -13,6 +13,8 @@ serve /srv/games     # or plain `serve` to share ./games
 
 `serve` prints its URLs. The port needs to be open on the laptop's firewall.
 
+On the homelab box itself (NixOS), it doesn't need starting by hand: it's the systemd service `homelab.service` from the box's NixOS config, started at boot. While a `serve` you started by hand holds port 8080, the service waits it out instead of fighting it.
+
 In WSL:
 
 ```sh

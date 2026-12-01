@@ -251,6 +251,22 @@ class Activation(Base):
         with self.assertRaises(S.ActionError):
             S.switch_generation(self.root, 9)
 
+    def test_lost_only_when_quiet(self):
+        """A job whose unit seems gone is "lost" only once its log has been quiet
+        a while: a switch re-executes systemd, and systemctl fails meanwhile."""
+        job = S.rebuild(self.root, "build")
+        (self.jobdir / f"{job['id']}.exit").unlink()      # as if still running
+        meta_file = S.JOBS.meta_dir / f"{job['id']}.json"
+        meta = json.loads(meta_file.read_text())
+        meta["started"] -= 120
+        meta_file.write_text(json.dumps(meta))
+        log = self.jobdir / f"{job['id']}.log"
+        with mock.patch.object(S, "_unit_active", return_value=False):
+            self.assertEqual(S.JOBS.view(job["id"])["state"], "running")   # log just written
+            os.utime(log, (time.time() - 120, time.time() - 120))
+            self.assertEqual(S.JOBS.view(job["id"])["state"], "lost")
+        self.assertIn('export HOME="${HOME:-/root}"', (self.jobdir / f"{job['id']}.sh").read_text())
+
     def test_root_owns_what_root_runs(self):
         job = S.rebuild(self.root, "build")
         setup = self.root.commands[-1]

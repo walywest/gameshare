@@ -37,7 +37,13 @@ devenv.nix         ONE devenv for everything (Go server package, python venv, ar
 
 ## How the live server runs
 
-The server box runs `devenv shell` then `serve --cd <folder>`. The `serve` script (in `devenv.nix`) is a bash loop:
+On the box, the homelab is the systemd service **`homelab.service`**, defined in the owner's NixOS config (`~/Desktop/nix-config/modules/homelab.nix`). It runs, as dumbledoor, `devenv shell --no-tui --no-reload -- serve --cd /home/dumbledoor/gameshare/games` from the repo at `/home/dumbledoor/gameshare`.
+- It starts at boot and restarts on failure (`Restart=always`).
+- It skips, rather than fights, while something else holds port 8080 (an `ExecCondition`): someone can still run `serve` by hand after `systemctl stop homelab`.
+- A NixOS switch never restarts it (`restartIfChanged = false`), because switches can be run from inside it.
+- `--no-reload` matters: an interactive `devenv shell` keeps a Nix daemon connection that blocks Nix upgrades (see Status).
+
+The `serve` script (in `devenv.nix`) is a bash loop:
 
 1. `go build` `server/` to `$DEVENV_STATE/game-share-cd` with the **pinned** Go (`${pkgs.go}`, Go 1.26 from `devenv.lock`) and `CGO_ENABLED=0 GOTOOLCHAIN=local`.
 2. Run it with `GAMESHARE_CD=<repo>` and `GAMESHARE_GO=<go>`.
@@ -47,7 +53,7 @@ The server box runs `devenv shell` then `serve --cd <folder>`. The `serve` scrip
 
 - **`server/` changed:** test-build it. If the build works, stop all services and exit 75. If it fails, keep running and report `buildErr`.
 - **Otherwise:** reload `homelab.json` and reconcile right away. The response lists `services` changes and `manifestErr`.
-- **`scripts.serve` text in `devenv.nix` changed:** set `shellChanged`. The running bash loop never re-reads itself, so this is the one change that needs a manual restart.
+- **`scripts.serve` text in `devenv.nix` changed:** set `shellChanged`. The running bash loop never re-reads itself, so this is the one change that needs a restart: `ssh homelab systemctl restart homelab`.
 
 Git auth comes from `GIT_PASS` in `.env` (repo root or `server/`), fed through a self-askpass. git is never allowed to prompt. See `update.go`.
 
@@ -83,12 +89,26 @@ Git auth comes from `GIT_PASS` in `.env` (repo root or `server/`), fed through a
 - If the Camoufox browser is missing, it installs in the background on start (`BROWSER` status in `/api/status`). Fast resolving works without it.
 - `PYTHONUNBUFFERED=1` is set in `homelab.json`, so its logs reach the page live.
 
+## Controlling the box: SSH
+
+The owner wants agents to have full control of the server **over SSH**. They don't want to walk to the box, so do the work yourself rather than handing them steps to run there.
+
+- `ssh homelab` is root@192.168.1.11 with the dedicated key `~/.ssh/myhomelab_claude` on the WSL machine (entries in `~/.ssh/config`; `homelab-me` is the owner's login as dumbledoor).
+- SSH is key-only (`modules/ssh.nix` in the NixOS config): no password works over SSH, for anyone.
+- **The NixOS config is `/home/dumbledoor/Desktop/nix-config`**, a flake in the owner's git repo, usually with uncommitted work of theirs. Never build `/etc/nixos` (a stale copy).
+  - Edit files as dumbledoor (`runuser -u dumbledoor -- ...`), so ownership stays theirs.
+  - `git add -N` new files, because a flake only sees tracked files.
+  - Rebuild as root with `nixos-rebuild <action> --flake /home/dumbledoor/Desktop/nix-config#dumbledoor`. The repo is a git `safe.directory` in `/etc/gitconfig`, so root may read it.
+  - Commit only your own files (`git commit --only -- <paths>`, as dumbledoor). Leave the owner's work alone, and don't push their repo unless asked.
+- **A plain SSH switch has no auto-rollback.** Use `nixos-rebuild test` first (a reboot undoes it), or switch through the NixOS unit (below), which arms one. Verify (homelab answers, `systemctl --failed` is empty, the change works) before making it permanent. If something's wrong: `nixos-rebuild switch --rollback`.
+- **Ask first** before deleting generations, `nix-collect-garbage -d`, or anything that touches networking, users, SSH, the bootloader or disks: a mistake there can cut off the box itself.
+
 ## NixOS unit (`modules/nixos/`)
 
-The owner wants agents to manage the box's NixOS through this unit, so this is how you change the server's OS.
+The owner's page for the box's NixOS: reading the config, and quick buttons (rebuild, generations, garbage collection, a root console). Agents use SSH instead; this unit is for the owner. Its API and `nixosctl` still work, and switching through them gives the auto-rollback described below.
 
-- **Access:** `nixosctl ...` in the devenv shell (or `python modules/nixos/nixosctl.py ...`). The owner chose **not to store the root password anywhere**: when it says "locked", ask the owner to run `nixosctl unlock` in their own terminal. That leaves only a session token in `~/.cache/myhomelab/nixos-token` (30 min idle, 12 h at most), which `nixosctl` then uses. Never ask for the password in chat, and never create or read a password file.
-- Pushing changes under `modules/nixos/` restarts the unit, which ends every session: push before the owner unlocks, or once the NixOS work is done.
+- **Access:** the page, or `nixosctl ...` in the devenv shell. The root password is **not stored anywhere**: `nixosctl unlock` (or the page) asks for it and keeps only a session token (30 min idle, 12 h at most). Never ask for the password in chat, and never create or read a password file.
+- Pushing changes under `modules/nixos/` restarts the unit, which ends every session.
 - **Which config:** the folder in `NIXOS_ADMIN_CONFIG` (`homelab.json`), the box's live flake, not `/etc/nixos` (see Status).
 - **Workflow for a config change:**
   1. `cat <file>` it to a local scratch copy, edit that, then `diff <file> <copy>` to check the change.
@@ -113,8 +133,8 @@ The owner wants agents to manage the box's NixOS through this unit, so this is h
 6. **Commit and push only when the owner asks.** Pushing `main` is what deploys, once someone presses `U`.
 7. Don't `pkill -f <pattern>` from a shell whose own command line contains the pattern, because it kills itself. Use `pgrep -x` or a PID.
 8. `FitFast-Downloader/` in the repo root is an untracked copy the owner made. Never commit or delete it.
-9. **The root password is never stored on the server or in the repo, and never printed.** The NixOS unit holds it in memory per session only; the owner unlocks with `nixosctl unlock` and agents use the session token. Root never runs a file the homelab user can still write (see "NixOS unit").
-10. **Never confirm an activation you haven't verified.** The auto-rollback is the only safety net for a box nobody is sitting at.
+9. **The root password is never stored on the server or in the repo, and never printed.** Agents reach root by SSH key; the NixOS unit holds the password in memory per session only. Root never runs a file the homelab user can still write (see "NixOS unit").
+10. **Never make a system change permanent before you've verified it** (confirming an activation, or switching after a `test`). Nobody is sitting at the box.
 
 ## Testing
 
@@ -149,7 +169,7 @@ go build -C server -o /tmp/hl-server . && GAMESHARE_REPO=$PWD /tmp/hl-server 180
 
 That's how the first homelab rollout was verified (2026-11-10).
 
-## Status (2026-11-20)
+## Status (2026-12-01)
 
 - The box runs the homelab from `main`. Deploys so far were `git push origin main`, then `POST /api/update` (same as `U` in gs); each came back on its own with FitFast healthy.
 - A real FitGirl download (HITMAN WoA, 120 parts) has gone through the page end to end, including extraction. Tests still use only the fakes (rule 3).
@@ -161,5 +181,12 @@ That's how the first homelab rollout was verified (2026-11-10).
 - Lessons from the first rebuild through the unit (2026-12-01):
   - An open interactive `devenv shell` (with its default reload) keeps a Nix daemon worker holding the store's shared lock. A Nix upgrade that needs the store exclusively then waits forever with no output. Find it with `/proc/locks` on `/nix/var/nix/db/big-lock`; killing that idle worker is safe. Services started as `devenv shell -- <cmd>` don't linger; the homelab service uses `--no-reload`.
   - With no swap, compiling something big (there, an outdated devenv pinned by the stale copy, building Nix from source) got the build OOM-killed after 2 h. Check a dry-build's "will be built" list for compilers' worth of work before switching.
-- The NixOS unit was deployed 2026-11-30 and answers on `/svc/nixos/`; it has not been used by an agent yet (that needs the owner to run `nixosctl unlock`).
+- The box's system as of 2026-12-01:
+  - **Version:** generation 55, NixOS 26.11 "Zokor", stable branch (it was on `nixos-unstable` before).
+  - **5 AM upgrade:** `system.autoUpgrade` updates nixpkgs and home-manager daily at 05:00, rebuilds the live flake and switches; it reboots only between 04:55 and 06:00, when the kernel changed. Logs: `journalctl -u nixos-upgrade`.
+  - **Memory:** zram swap of 3.7 GB.
+  - **Homelab:** `homelab.service` (took over from the hand-started one on 2026-12-01).
+  - **SSH:** key-only.
+  - **The owner's config repo:** these changes are committed there as `075f1a0` (local, not pushed to GitHub).
+- The NixOS unit's auto-rollback was exercised for real on 2026-12-01: three switches, each verified and then confirmed.
 - Ideas that weren't asked for: a gs FitFast pane (the owner chose the page instead), and auth for any internet exposure (the owner said LAN only "for now").

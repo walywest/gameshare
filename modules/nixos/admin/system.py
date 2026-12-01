@@ -392,11 +392,14 @@ class Jobs:
             jid = time.strftime("%Y%m%d%H%M%S") + secrets.token_hex(3)
             job_sh, undo_sh = JOBDIR / f"{jid}.sh", JOBDIR / f"{jid}.undo.sh"
             log, exitf = JOBDIR / f"{jid}.log", JOBDIR / f"{jid}.exit"
-            lines = [f"( {command}\n)", "code=$?"]
+            # systemd gives root units no HOME; Nix and git look there for their config.
+            home = 'export HOME="${HOME:-/root}"'
+            lines = [home, f"( {command}\n)", "code=$?"]
             undo_src = None
             if rollback:
                 confirm, rolled = STATE / "confirm" / jid, JOBDIR / f"{jid}.rolled"
                 undo_src = _tmp_file((
+                    f"{home}\n"
                     f"[ -e {q(confirm)} ] && exit 0\n"
                     f"{{ echo; echo 'Not confirmed within {CONFIRM_S}s: rolling back to generation {prev}.'\n"
                     f"  {rollback} && echo 'Rolled back.' && touch {q(rolled)}\n"
@@ -456,8 +459,12 @@ class Jobs:
                     state = "awaiting confirmation"
                 else:
                     state = "rolling back"
-        elif time.time() - meta["started"] > 30 and not _unit_active(meta["unit"]):
-            state = "lost"        # its unit is gone without an exit code: killed
+        elif (time.time() - meta["started"] > 30 and time.time() - _mtime(log) > LOST_QUIET_S
+              and not _unit_active(meta["unit"])):
+            # Its unit is gone without an exit code: killed. A unit that just wrote
+            # to its log isn't gone: systemctl fails for a moment while systemd
+            # re-executes itself, which every switch does.
+            state = "lost"
         try:
             size = log.stat().st_size
         except OSError:
@@ -507,6 +514,16 @@ class Jobs:
             raise ActionError("no such job")
         root.run(f"systemctl stop {q(meta['unit'])}", timeout=60)
         return self.view(jid, offset=1 << 62)
+
+
+LOST_QUIET_S = 60
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _unit_active(unit: str) -> bool:
