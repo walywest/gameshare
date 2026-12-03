@@ -43,6 +43,7 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   wifi-stick.nix, wifi-follower.nix  Wi-Fi without a cable (see "Followers": Wi-Fi)
   tests/wifi.nix   NixOS VM tests of both, with simulated radios
   desktop.nix      the master's desktop on a follower (HOMELAB_DESKTOP=<master's nix-config>): its Hyprland files and packages
+  games.nix        Windows games on a desktop follower: the master's Lutris Wine-GE through nix-ld, `zomboid` (Project Zomboid)
   mission.nix      mission mode (HOMELAB_MISSION=1): the follower runs the homelab (page + FitFast) while the master is out of sight
   mission/pack.sh  on the master: packs the deployed server, FitFast, its venv and browser into a bundle the cache serves
   mission/watch.sh on the follower, every 30 s: undock/dock, and the downloads the page sends it (tests/test_mission_watch.py)
