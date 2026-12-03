@@ -694,6 +694,8 @@ class Handler(BaseHTTPRequestHandler):
         ok = {"pause": MANAGER.pause, "resume": MANAGER.resume, "retry": MANAGER.retry}[action](gid)
         if not ok:
             return self._json(HTTPStatus.CONFLICT, {"error": f"can't {action} it now"})
+        # Logged, so a paused game can be told from a stuck one later.
+        get_logger().info("web: download %s: %s by %s", gid, action, self.client_address[0])
         return self._json(HTTPStatus.OK, {"ok": True})
 
     def do_DELETE(self):
@@ -704,6 +706,7 @@ class Handler(BaseHTTPRequestHandler):
         if m and not m.group(2):
             if MANAGER is None or not MANAGER.remove(m.group(1)):
                 return self._json(HTTPStatus.NOT_FOUND, {"error": "no such download"})
+            get_logger().info("web: download %s: removed by %s", m.group(1), self.client_address[0])
             return self._json(HTTPStatus.OK, {"removed": True})
         m = _JOB_PATH.match(self.path.split("?", 1)[0])
         job = JOBS.get(m.group(1)) if m and not m.group(2) else None

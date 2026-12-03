@@ -8,13 +8,15 @@ A home server on a Linux laptop, driven from a Windows/WSL machine on the same L
 
 ```
 server/            Go server (port 8080): file API, CD updates, service supervisor, homelab page
-  main.go          file API (list/tree/upload/delete/dl/speed), startup, signals
+  main.go          file API (list/tree/upload/delete/dl/speed), startup, signals. /api/tree takes
+                   skip=archives and busy=refuse (409 while a service writes there) for the page; gs sends neither
   update.go        CD: POST /api/update -> git pull, then rebuild+exit 75 or reconcile services
   services.go      the reconciler: homelab.json -> running processes, /svc/<name>/ proxy
   storage.go       GET /api/storage (disk, folder sizes, .rar folders) and /api/transfers (live, read from file offsets)
   folders.go       GET /zip (folder as a stored zip, streamed; skip=archives for extracted files only),
                    POST /api/archives/delete (RAR volumes only), POST /api/extracted/delete (all but the download)
-  web.go, web/     the homelab page (single embedded index.html, vanilla JS, no CDN)
+  web.go, web/     the homelab page (single embedded index.html, vanilla JS, no CDN). Folder downloads
+                   ("folder downloads" in index.html) write into a picked folder with the File System Access API
   preflight.go     disk/NIC checks printed at startup
 client/            gs: Bubble Tea TUI for transfers (runs in WSL). Its only homelab link is `U` (update)
 modules/fitfast/   FitFast downloader (Python), imported with git subtree (history kept)
@@ -176,6 +178,18 @@ That's how the first homelab rollout was verified (2026-11-10).
 - **Mirrors:** a part has `mirrors` (other hosts' copies of the same file) and `via` (the one in use). `Part.url()` is what gets resolved; `Part.source` stays the key for `state.py`, and the filename stays the same, so a switch resumes the same file. `_mark_failed` switches at once on a `DeadLinkError`, else after `MIRROR_AFTER` (3) attempts without progress; Retry resets `via`. DataNodes has no browserless path (the server checks a Turnstile token); its plugin passes the check in Camoufox and ticks the box when Turnstile asks for it. Probed and resolved live 2026-11-22 on a FitGirl part; each resolve is ~25 s.
 - BuzzHeavier was verified live on 2026-11-20 against a SteamRIP file (bzzhr.to/ijvxifbx5sgh): the fast path and the Camoufox fallback both resolve it, and a run through the page checked it, downloaded at ~2.2 MB/s over 8 connections, and resumed after a pause and after a server restart. That test download was removed before it finished.
 - Transfer tracking must never sit on the copy path: `/dl` relies on sendfile, so progress is read from the file offset, not by wrapping the writer.
+- **Folder downloads in the page** (2026-12-03) were tested in headless Chrome 150, with the origin-private file system standing in for a picked folder (the same handle API). The scenarios:
+  - the server killed mid-transfer;
+  - two reloads;
+  - stop and continue;
+  - a file changed on the server between a stop and a continue;
+  - a connection that hangs without closing (caught by the 20 s stall watchdog).
+
+  Every file's SHA-256 matched, at ~140 MB/s on localhost. Not yet tried on the owner's Windows Chrome: Chrome may run Safe Browsing on executables written this way, and a file it refuses shows as failed, with a direct download link.
+  - **Gotchas:**
+    - A file being written lives in a swap copy until `close()`. The page closes open files on `pagehide`, so a reload keeps them.
+    - From `pagehide` on, it doesn't save job state: unloading makes the file calls fail.
+    - Resuming copies the partial file into the swap first (`keepExistingData`), so the stall clock only runs while waiting on the network.
 - The box is NixOS (host `dumbledoor`, 7.4 GB RAM, 8 cores). Camoufox runs on it: a DataNodes resolve, which needs the browser, worked there on 2026-11-30 (38 s).
 - **Its live config is `/home/dumbledoor/Desktop/nix-config`**: a flake in a git repo (origin `github:walywest/myconfig`), usually with uncommitted changes, which the owner builds with `sudo nixos-rebuild switch --flake .`. **`/etc/nixos` is a stale copy** from early 2026 that nothing builds from; never build it (a switch from it would roll the system back months). The unit's `NIXOS_ADMIN_CONFIG` (in `homelab.json`) points at the live one, rebuilds pass `--flake <dir>#<hostname>`, new files get `git add --intent-to-add` (a flake only sees tracked files), and `flake.lock` is chowned back to the repo's owner after Nix rewrites it as root.
 - Lessons from the first rebuild through the unit (2026-12-01):

@@ -109,14 +109,25 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"entries": entries, "free": freeBytes()})
 }
 
-// handleTree lists every file under a path, so the client can queue a folder file by
-// file and resume each one on its own. Name is the path from the served root.
+// handleTree lists every file under a path, so a client (gs, or the page's folder
+// download) can fetch a folder file by file and resume each one on its own. Name is
+// the path from the served root. skip=archives leaves the RAR download out, as /zip
+// does. busy=refuse answers 409 while a service still writes in there; gs doesn't
+// ask, so it keeps taking a folder as it stands.
 func handleTree(w http.ResponseWriter, r *http.Request) {
-	start, err := resolve(r.URL.Query().Get("path"))
+	q := r.URL.Query()
+	start, err := resolve(q.Get("path"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if q.Get("busy") == "refuse" {
+		if p := serviceBusy(start); p != "" {
+			http.Error(w, "a service is still downloading or extracting in "+p+"; wait until it's done", http.StatusConflict)
+			return
+		}
+	}
+	extractedOnly := q.Get("skip") == "archives"
 	files := []entry{}
 	err = filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -128,7 +139,7 @@ func handleTree(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !d.Type().IsRegular() || extractedOnly && !extractedFile(d.Name()) {
 			return nil
 		}
 		info, err := d.Info()

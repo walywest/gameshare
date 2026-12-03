@@ -230,6 +230,32 @@ func TestExtracted(t *testing.T) {
 	}
 }
 
+func TestTreeExtracted(t *testing.T) {
+	gameFolder(t)
+	names := func(q string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handleTree(w, httptest.NewRequest(http.MethodGet, "/api/tree?"+q, nil))
+		var files []entry
+		if err := json.Unmarshal(w.Body.Bytes(), &files); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("%s: %d %s", q, w.Code, w.Body)
+		}
+		var out []string
+		for _, f := range files {
+			out = append(out, f.Name)
+		}
+		sort.Strings(out)
+		return strings.Join(out, "|")
+	}
+	want := "FitFast/Game/MD5/fitgirl-bins.md5|FitFast/Game/Redist/deep/vc.exe|FitFast/Game/fg-01.bin|FitFast/Game/setup.exe"
+	if got := names("path=FitFast/Game&skip=archives&busy=refuse"); got != want {
+		t.Errorf("extracted files: %s, want %s", got, want)
+	}
+	if got := names("path=FitFast/Game"); strings.Count(got, "|") != 6 {
+		t.Errorf("whole folder: %s, want 7 files", got)
+	}
+}
+
 func extractedReq(p string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	handleDeleteExtracted(w, httptest.NewRequest(http.MethodPost, "/api/extracted/delete?path="+url.QueryEscape(p), nil))

@@ -107,6 +107,16 @@ func TestSupervisor(t *testing.T) {
 	if got := s.busyPaths(); len(got) != 1 || got[0] != "FitFast/Game" {
 		t.Fatalf("busy: %v", got)
 	}
+	// The page's folder download is refused there; gs's plain listing isn't.
+	root = served
+	os.MkdirAll(filepath.Join(served, "FitFast", "Game"), 0o755)
+	for q, want := range map[string]int{"path=FitFast&busy=refuse": http.StatusConflict, "path=FitFast": http.StatusOK} {
+		tw := httptest.NewRecorder()
+		handleTree(tw, httptest.NewRequest("GET", "/api/tree?"+q, nil))
+		if tw.Code != want {
+			t.Errorf("tree %s: %d, want %d", q, tw.Code, want)
+		}
+	}
 
 	// A broken manifest keeps the last good one running.
 	os.WriteFile(filepath.Join(repo, manifestName), []byte("{nope"), 0o644)

@@ -110,6 +110,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
   <section id="transfers">
     <h2>Transfers</h2>
     <div class="meta">Uploads and downloads moving through the server right now. gs keeps its own queue on the WSL machine; an item shows here once it's moving.</div>
+    <div id="fd-jobs"></div>
     <div id="tr-body"></div>
   </section>
 
@@ -119,9 +120,10 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <div class="row">
       <button class="small" id="fl-up-files">Upload files</button>
       <button class="small" id="fl-up-dir">Upload folder</button>
-      <button class="small" id="fl-zip">Download this folder (.zip)</button>
+      <button class="small" id="fl-get">Download this folder</button>
+      <button class="small" id="fl-zip" title="One .zip built on the fly. It can't resume, but works in any browser">as .zip</button>
       <button class="small danger" id="fl-arch" data-arch="" hidden></button>
-      <button class="small" id="fl-xdl" data-zipx="" hidden></button>
+      <button class="small" id="fl-xdl" data-getx="" hidden></button>
       <button class="small danger" id="fl-xdel" data-xdel="" hidden></button>
       <input type="file" id="fl-pick-files" multiple hidden>
       <input type="file" id="fl-pick-dir" webkitdirectory multiple hidden>
@@ -130,7 +132,8 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <div id="fl-uploads"></div>
     <div id="fl-body"></div>
     <div class="meta" style="margin-top:8px">Drop files or folders anywhere on this box to upload them here. Uploads resume if you pick the same files again after a drop.
-      Folders download as a .zip built on the fly, which can't resume; for big games over a shaky link, gs is safer.</div>
+      A folder downloads as itself, file by file, into a folder you pick on this computer (Chrome or Edge). It survives a dropped connection,
+      a server restart and a closed tab: files already there are kept, and half-done ones carry on. "as .zip" works in any browser but can't resume.</div>
   </section>
 
   <section>
@@ -413,7 +416,7 @@ async function loadFitFast() {
         ${canPause ? `<button class="small" data-act="pause" data-id="${g.id}">Pause</button>` : ""}
         ${g.state === "paused" ? `<button class="small" data-act="resume" data-id="${g.id}">Resume</button>` : ""}
         ${(c.failed || c.error || g.state === "failed") ? `<button class="small" data-act="retry" data-id="${g.id}">Retry</button>` : ""}
-        ${canGet ? `<button class="small" data-zipx="${esc(g.folder)}">Download extracted (.zip${ex ? ", " + bytes(ex.extracted) : ""})</button>` : ""}
+        ${canGet ? `<button class="small" data-getx="${esc(g.folder)}" title="Downloads them into a folder you pick on this computer">Download extracted${ex ? " (" + bytes(ex.extracted) + ")" : ""}</button>` : ""}
         ${canDropEx ? `<button class="small danger" data-xdel="${esc(g.folder)}">Delete extracted files (${bytes(ex.extracted)})</button>` : ""}
         ${arch ? `<button class="small danger" data-arch="${esc(g.folder)}">Delete .rar archives (${bytes(arch.size)})</button>` : ""}
         <button class="small" data-act="remove" data-id="${g.id}">Remove</button>
@@ -672,8 +675,8 @@ document.addEventListener("click", async e => {
 // itself (volumes, aria2 resume files, FitFast's dotfiles).
 const sayFor = b => { const s = b.closest("section"); return s && s.id === "files" ? flMsg : s && s.id === "fitfast" ? ffMsg : banner; };
 document.addEventListener("click", async e => {
-  const z = e.target.closest("button[data-zipx]");
-  if (z && !z.hidden) { downloadZip(z.dataset.zipx, true, sayFor(z)); return; }
+  const z = e.target.closest("button[data-getx]");
+  if (z && !z.hidden) { downloadFolder(z.dataset.getx, true, sayFor(z)); return; }
   const b = e.target.closest("button[data-xdel]"); if (!b || b.hidden) return;
   const dir = b.dataset.xdel, ex = archExact(dir), say = sayFor(b);
   if (!ex || !ex.extracted) { say("No extracted files beside the archives there."); return; }
@@ -740,12 +743,12 @@ async function loadFiles(force) {
   if (arch) ab.textContent = `Delete .rar archives here (${arch.n} · ${bytes(arch.size)})`;
   const ex = archExact(p), withEx = !!(p && ex && ex.extracted > 0);
   $("fl-xdl").hidden = $("fl-xdel").hidden = !withEx;
-  $("fl-xdl").dataset.zipx = $("fl-xdel").dataset.xdel = p;
+  $("fl-xdl").dataset.getx = $("fl-xdel").dataset.xdel = p;
   if (withEx) {
-    $("fl-xdl").textContent = `Download extracted files (.zip · ${bytes(ex.extracted)})`;
+    $("fl-xdl").textContent = `Download extracted files (${bytes(ex.extracted)})`;
     $("fl-xdel").textContent = `Delete extracted files (${ex.extractedFiles} · ${bytes(ex.extracted)})`;
   }
-  $("fl-zip").textContent = p ? "Download this folder (.zip)" : "Download everything (.zip)";
+  $("fl-get").textContent = p ? "Download this folder" : "Download everything";
   let d;
   try { d = await api("GET", "/api/list?path=" + enc(p)); }
   catch (e) { $("fl-body").innerHTML = `<div class="msg err">${esc(e.message)}</div>`; flKey = ""; return; }
@@ -762,13 +765,13 @@ async function loadFiles(force) {
       return `<tr><td class="name"><span class="icon">${f.dir ? "▸" : "·"}</span>${f.dir ? `<a class="dir" data-go="${esc(rel)}">${esc(f.name)}</a>` : esc(f.name)}</td>
         <td class="num opt">${f.mtime ? new Date(f.mtime).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""}</td>
         <td class="num">${size}</td>
-        <td class="act">${f.dir ? `<button class="small" data-zip="${esc(rel)}" title="Downloads the folder as a .zip">Download</button> ` : `<a class="btn" href="/dl?path=${enc(rel)}" download>Download</a> `}<button class="small" data-del="${esc(rel)}" data-dir="${f.dir ? 1 : ""}">Delete</button></td></tr>`;
+        <td class="act">${f.dir ? `<button class="small" data-get="${esc(rel)}" title="Downloads the folder into a folder you pick on this computer">Download</button> ` : `<a class="btn" href="/dl?path=${enc(rel)}" download>Download</a> `}<button class="small" data-del="${esc(rel)}" data-dir="${f.dir ? 1 : ""}">Delete</button></td></tr>`;
     }).join("")}</table>`;
 }
 window.addEventListener("hashchange", () => { flMsg(""); loadFiles(true); });
 $("files").addEventListener("click", async e => {
   const a = e.target.closest("[data-go]"); if (a) { e.preventDefault(); go(a.dataset.go); return; }
-  const z = e.target.closest("button[data-zip]"); if (z) { downloadZip(z.dataset.zip); return; }
+  const z = e.target.closest("button[data-get]"); if (z) { downloadFolder(z.dataset.get, false, flMsg); return; }
   const b = e.target.closest("button[data-del]"); if (!b) return;
   const p = b.dataset.del;
   if (!confirm(`Delete ${b.dataset.dir ? "the folder " : ""}"${p}"${b.dataset.dir ? " and everything in it" : ""} from the server? This can't be undone.`)) return;
@@ -833,6 +836,351 @@ async function downloadZip(p, extractedOnly, say = flMsg) {
   say(`Downloading ${extractedOnly ? "the extracted files of " : ""}${p || "the whole share"} as a .zip. The browser can't show its size up front; Transfers at the top shows the progress.`);
 }
 
+// ── folder downloads ─────────────────────────────────────────────────────────
+// A folder comes down as itself, file by file, into a folder picked on this
+// computer (the File System Access API: Chrome and Edge). A file carries on from
+// what's on disk already with a Range request, so a dropped connection or a server
+// restart costs nothing: the job waits for the server and goes on. Jobs stay in
+// IndexedDB until they finish, so a reload or a closed tab picks them up again.
+// If-Range uses the ETag /dl sends ("<size>-<mtime ms>"), so keep the two in step.
+// FD_STALL: a connection that sends nothing for this long is dead even if it never
+// says so (Wi-Fi dropped, the box lost power), so it's dropped and tried again.
+const FD_WORKERS = 3, FD_FLUSH = 8 << 20, FD_STALL = 20000;
+const fdJobs = [], fdOpen = new Set(), fdWriting = new Set();
+let fdHelpFor = null, fdTimer = null, fdLeaving = false;
+// A file being written lives in a temporary copy until it's closed, so closing them
+// as the page goes keeps what's written so far. While the page unloads, its file
+// calls fail fast and every file left would look failed: saving that would stop the
+// reloaded page from carrying on, so nothing is saved from then on.
+window.addEventListener("pagehide", () => {
+  fdLeaving = true;
+  for (const w of fdWriting) w.close().catch(() => {});
+});
+window.addEventListener("pageshow", () => { fdLeaving = false; });
+
+const fdStore = (() => {
+  let db = null;
+  const open = () => db || (db = new Promise((res, rej) => {
+    const r = indexedDB.open("homelab", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("folder-downloads", { keyPath: "id" });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const run = async (mode, fn) => {
+    const t = (await open()).transaction("folder-downloads", mode);
+    const req = fn(t.objectStore("folder-downloads"));
+    return new Promise((res, rej) => { t.oncomplete = () => res(req.result); t.onerror = t.onabort = () => rej(t.error); });
+  };
+  // Without storage (a private window, say) a job just can't be picked up after a reload.
+  const quiet = p => p.catch(err => console.warn("folder download not saved:", err));
+  return {
+    all: () => run("readonly", s => s.getAll()).catch(() => []),
+    save: j => quiet(run("readwrite", s => s.put({ id: j.id, src: j.src, extractedOnly: j.extractedOnly, parent: j.parent,
+      name: j.name, etags: j.etags, held: j.held, created: j.created }))),
+    drop: id => quiet(run("readwrite", s => s.delete(id))),
+  };
+})();
+
+const fdJob = rec => Object.assign(rec, { state: "queued", ctl: null, files: 0, okFiles: 0, skipped: 0, failed: [], total: 0,
+  doneBytes: 0, cur: new Map(), waiting: "", error: "", rate: 0, lastBytes: 0, lastAt: 0 });
+const fdBytes = j => j.doneBytes + [...j.cur.values()].reduce((a, b) => a + b, 0);
+const fdDest = j => j.parent.name === j.name ? j.name : j.parent.name + "/" + j.name;
+
+async function downloadFolder(p, extractedOnly, say = flMsg) {
+  if (!window.showDirectoryPicker) {
+    fdHelpFor = { p, extractedOnly: !!extractedOnly }; fdRender();
+    $("fd-jobs").scrollIntoView({ behavior: "smooth", block: "center" });
+    say("This browser can't save into a folder yet; see Transfers for the one-time setting, or take a .zip.", true);
+    return;
+  }
+  const name = p ? p.split("/").pop() : "share";
+  let parent;
+  try { parent = await window.showDirectoryPicker({ id: "homelab-download", mode: "readwrite", startIn: "downloads" }); }
+  catch (err) { if (err.name !== "AbortError") say("Can't use that folder: " + err.message, true); return; }
+  // Picking the folder itself (to finish an earlier download) writes into it; any other gets it inside.
+  const job = fdJob({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), src: p, extractedOnly: !!extractedOnly,
+    parent, name, etags: {}, held: false, created: Date.now() });
+  fdStore.save(job);
+  fdQueue(job);
+  say(`Downloading ${extractedOnly ? "the extracted files of " : ""}${p || "the whole share"} into ${fdDest(job)} on this computer. ` +
+    "Progress is under Transfers. It carries on after a dropped connection, a server restart or a reload.");
+}
+
+function fdQueue(job) {
+  if (!fdJobs.includes(job)) fdJobs.push(job);
+  Object.assign(job, { state: "queued", held: false, error: "", waiting: "" });
+  fdPump();
+}
+function fdPump() {
+  fdRender();
+  if (fdJobs.some(j => j.ctl)) return;
+  const job = fdJobs.find(j => j.state === "queued");
+  if (job) fdRun(job).finally(fdPump);
+}
+
+async function fdRun(job) {
+  const ctl = job.ctl = new AbortController();
+  Object.assign(job, { state: "listing", okFiles: 0, skipped: 0, failed: [], doneBytes: 0, cur: new Map(), rate: 0, lastBytes: 0, lastAt: 0 });
+  fdTick();
+  // One tab per job: two would write the same files.
+  const locked = cb => navigator.locks ? navigator.locks.request("homelab-folder-download-" + job.id, { ifAvailable: true }, cb) : cb(true);
+  try {
+    await locked(async lock => {
+      if (!lock) throw Object.assign(new Error("Another tab of this page is running this download."), { other: true });
+      await fdWork(job, ctl.signal);
+    });
+    if (fdLeaving) return;
+    job.state = "done";
+    job.held = job.failed.length > 0;
+    job.held ? fdStore.save(job) : fdStore.drop(job.id);
+  } catch (err) {
+    if (fdLeaving) return;
+    job.state = err.other ? "interrupted" : ctl.signal.aborted && !job.error ? "stopped" : "failed";
+    if (job.state === "failed") job.error ||= fdFatal(err) || err.message || String(err);
+    if (err.other) job.error = err.message;
+    else { job.held = true; fdStore.save(job); }
+  } finally {
+    job.ctl = null; job.waiting = ""; job.cur.clear();
+    fdRender();
+  }
+}
+
+async function fdWork(job, sig) {
+  let list;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fdFetch(`/api/tree?path=${enc(job.src)}&busy=refuse${job.extractedOnly ? "&skip=archives" : ""}`, {}, sig);
+      list = await r.json();
+      break;
+    } catch (err) {
+      if (sig.aborted || !(err.network || err.status >= 500)) throw err;
+      await fdWait(job, attempt, sig);
+    }
+  }
+  const prefix = job.src ? job.src + "/" : "";
+  const items = list.map(f => ({ path: f.name, rel: f.name.slice(prefix.length), size: f.size, etag: `"${f.size}-${f.mtime}"` }));
+  if (!items.length) throw new Error("There's nothing to download there.");
+  job.dir = job.parent.name === job.name ? job.parent : await job.parent.getDirectoryHandle(job.name, { create: true });
+  for (const it of items) job.etags[it.rel] ??= it.etag;
+  fdStore.save(job);
+  Object.assign(job, { state: "downloading", files: items.length, total: items.reduce((n, it) => n + it.size, 0) });
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length && !sig.aborted) {
+      const it = items[next++];
+      try {
+        if (await fdFile(job, it, sig)) job.skipped++;
+        job.okFiles++; job.doneBytes += it.size;
+      } catch (err) {
+        if (sig.aborted) return;
+        const fatal = fdFatal(err);
+        if (fatal) { job.error = fatal; job.ctl.abort(); return; }
+        job.failed.push({ path: it.path, rel: it.rel, error: `${it.step}: ${err.message || err}` });
+      } finally { job.cur.delete(it.rel); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(FD_WORKERS, items.length) }, worker));
+  if (sig.aborted) throw new Error(job.error || "stopped");
+}
+
+// One file. What's on disk counts; the rest comes with a Range request. Network
+// trouble (the server restarting) is retried for as long as it takes; anything the
+// server or the disk refuses fails the file. Returns true if it was there already.
+async function fdFile(job, it, sig) {
+  const segs = it.rel.split("/"), name = segs.pop();
+  it.step = "creating it here"; // what a failure names
+  let d = job.dir;
+  for (const s of segs) d = await d.getDirectoryHandle(s, { create: true });
+  const fh = await d.getFileHandle(name, { create: true });
+  let stale = job.etags[it.rel] !== it.etag; // changed on the server since the job began: what's here is the old one
+  for (let tries = 0, odd = 0, fetched = false; ; fetched = true) {
+    it.step = "checking what's on disk";
+    let have = stale ? 0 : (await fh.getFile()).size;
+    if (have === it.size) return !fetched;
+    if (have > it.size) have = 0;
+    job.cur.set(it.rel, have);
+    let w = null, got = have, pend = [], pendN = 0, since = 0;
+    const flush = async () => { if (pendN) { const b = new Blob(pend); pend = []; pendN = 0; it.step = "writing"; await w.write(b); } };
+    // The stall clock runs only while waiting on the network: copying a big partial
+    // file to resume it can take a while, and mustn't count.
+    const stall = new AbortController();
+    const watch = setInterval(() => { if (since && Date.now() - since > FD_STALL) stall.abort(); }, 1000);
+    const net = async p => { since = Date.now(); try { return await p; } finally { since = 0; } };
+    try {
+      it.step = "fetching it";
+      const r = await net(fdFetch("/dl?path=" + enc(it.path), have ? { Range: `bytes=${have}-`, "If-Range": it.etag } : {}, sig,
+        AbortSignal.any([sig, stall.signal])));
+      if (r.status !== 206) have = got = 0; // the whole file: it changed, so start over
+      it.step = "opening it for writing";
+      w = await fh.createWritable({ keepExistingData: have > 0 });
+      fdWriting.add(w);
+      if (have) await w.seek(have);
+      const reader = r.body.getReader();
+      for (;;) {
+        let c;
+        try { c = await net(reader.read()); } catch (err) { throw Object.assign(err, { network: true }); }
+        if (c.done) break;
+        pend.push(c.value); pendN += c.value.byteLength; got += c.value.byteLength;
+        job.cur.set(it.rel, got); job.waiting = ""; tries = 0;
+        if (pendN >= FD_FLUSH) await flush();
+      }
+      await flush();
+      it.step = "saving it";
+      fdWriting.delete(w);
+      await w.close(); w = null; stale = false;
+      if (got !== it.size) throw Object.assign(new Error(`got ${bytes(got)} of ${bytes(it.size)}; it may have changed on the server`), { odd: true });
+      if (job.etags[it.rel] !== it.etag) { job.etags[it.rel] = it.etag; fdStore.save(job); }
+      return false;
+    } catch (err) {
+      // Keep what arrived: once it's on disk, it's the new file's start, so the next try resumes it.
+      if (w) { fdWriting.delete(w); try { if (err.network) await flush(); await w.close(); stale = false; } catch {} }
+      if (sig.aborted) throw err;
+      if (err.network) { await fdWait(job, tries++, sig); continue; }
+      if ((err.status >= 500 || err.odd) && odd++ < 3) { await fdWait(job, odd, sig); continue; }
+      throw err;
+    } finally { clearInterval(watch); }
+  }
+}
+
+async function fdFetch(url, headers, sig, signal = sig) {
+  let r;
+  try { r = await fetch(url, { headers, signal, cache: "no-store" }); }
+  catch (err) { throw Object.assign(err, { network: !sig.aborted }); }
+  if (!r.ok) throw Object.assign(new Error((await r.text().catch(() => "")).trim() || "HTTP " + r.status), { status: r.status });
+  return r;
+}
+
+// Waits before a retry, longer each time up to 10 s. Stop cuts it short.
+function fdWait(job, n, sig) {
+  job.waiting = "The server isn't answering (restarting?). Retrying every few seconds; nothing is lost.";
+  fdRender();
+  return new Promise(res => {
+    const t = setTimeout(res, Math.min(10000, 1000 * 2 ** n));
+    sig.addEventListener("abort", () => { clearTimeout(t); res(); }, { once: true });
+  });
+}
+
+// Errors that would fail every file, so the job stops instead.
+function fdFatal(err) {
+  if (err.name === "QuotaExceededError") return "The disk on this computer is full. Free some space, then press Continue.";
+  if (err.name === "NotAllowedError") return "The browser took back the permission to write in that folder. Press Continue to give it again.";
+  if (err.name === "NotFoundError") return "The folder on this computer was moved or deleted. Press Continue to start it again.";
+  return "";
+}
+
+async function fdContinue(job) {
+  try {
+    if (await job.parent.queryPermission({ mode: "readwrite" }) !== "granted" &&
+        await job.parent.requestPermission({ mode: "readwrite" }) !== "granted") throw new Error("The browser didn't allow writing in that folder.");
+  } catch (err) { job.error = err.message; fdRender(); return; }
+  fdQueue(job);
+  fdStore.save(job);
+}
+
+// Jobs a closed or reloaded tab left behind. One that was running carries on by
+// itself if the browser still lets this page write in its folder.
+async function fdRestore() {
+  const recs = (await fdStore.all()).sort((a, b) => a.created - b.created);
+  for (const rec of recs) {
+    if (fdJobs.some(j => j.id === rec.id)) continue;
+    const job = fdJob(rec);
+    job.state = "interrupted";
+    fdJobs.push(job);
+    let ok = false;
+    try { ok = !rec.held && await rec.parent.queryPermission({ mode: "readwrite" }) === "granted"; } catch {}
+    if (ok) fdQueue(job);
+  }
+  fdRender();
+}
+
+function fdTick() {
+  if (fdTimer) return;
+  fdTimer = setInterval(() => {
+    const now = Date.now(), active = fdJobs.filter(j => j.ctl);
+    for (const j of active) {
+      const b = fdBytes(j);
+      if (j.lastAt) { const r = Math.max(0, (b - j.lastBytes) * 1000 / (now - j.lastAt)); j.rate = j.rate ? j.rate * 0.7 + r * 0.3 : r; }
+      j.lastBytes = b; j.lastAt = now;
+    }
+    fdRender();
+    if (!active.length) { clearInterval(fdTimer); fdTimer = null; }
+  }, 1000);
+}
+
+const fdClass = { queued: "s-muted", listing: "s-warn", downloading: "s-warn", stopped: "s-muted", interrupted: "s-muted", done: "s-ok", failed: "s-bad" };
+function fdRender() {
+  const html = fdJobs.map(j => {
+    const got = fdBytes(j), active = !!j.ctl;
+    const partial = j.state === "done" && j.failed.length > 0;
+    const state = partial ? "done, with failures" : j.state;
+    const facts = [];
+    if (j.files) facts.push(`${j.okFiles + j.failed.length} / ${j.files} files`, `${bytes(got)} / ${bytes(j.total)}`);
+    if (j.skipped) facts.push(`${j.skipped} already there`);
+    if (active && j.rate > 1024 && j.state === "downloading") facts.push(bytes(j.rate) + "/s", "ETA " + eta(j.total - got, j.rate));
+    facts.push("→ " + fdDest(j) + " on this computer");
+    const note = j.state === "interrupted" && !j.error ? "Not finished. Continue checks every file and fetches what's missing; files already there are kept."
+      : j.state === "stopped" ? "Stopped. Continue picks up where it left off." : "";
+    const cur = active ? [...j.cur.keys()].slice(0, FD_WORKERS) : [];
+    return `<div class="card"><div class="card-head">
+        <span class="name">${esc(j.src || "the whole share")}${j.extractedOnly ? " (extracted files)" : ""}</span>
+        <span class="badge ${partial ? "s-warn" : fdClass[j.state] || "s-muted"}">${esc(state)}</span>
+        ${active || j.state === "queued" ? `<button class="small" data-fd="stop" data-id="${j.id}">Stop</button>` : `<button class="small" data-fd="continue" data-id="${j.id}">${partial ? "Try again" : j.state === "done" ? "Check again" : "Continue"}</button>`}
+        ${active ? "" : `<button class="small" data-fd="forget" data-id="${j.id}" title="Forgets the job; the files on this computer stay">${j.state === "done" && !partial ? "Dismiss" : "Forget"}</button>`}
+      </div>
+      <div class="bar"><div style="width:${j.total ? (100 * got / j.total).toFixed(1) : 0}%"></div></div>
+      <div class="facts">${esc(facts.join(" · "))}</div>
+      ${cur.length ? `<div class="facts">${cur.map(esc).join("<br>")}</div>` : ""}
+      ${j.waiting && active ? `<div class="facts s-warn">${esc(j.waiting)}</div>` : ""}
+      ${note ? `<div class="facts">${esc(note)}</div>` : ""}
+      ${j.error ? `<div class="facts s-bad">${esc(j.error)}</div>` : ""}
+      ${j.failed.length ? `<details data-fdfail="${j.id}" ${fdOpen.has(j.id) ? "open" : ""}><summary class="s-bad">${j.failed.length} file${j.failed.length === 1 ? "" : "s"} failed. Try again fetches them again, or take one on its own</summary><div class="parts"><table>${
+        j.failed.map(f => `<tr><td>${esc(f.rel)}<div class="s-bad">${esc(f.error)}</div></td><td class="num"><a class="btn" href="/dl?path=${enc(f.path)}" download>Download</a></td></tr>`).join("")}</table></div></details>` : ""}
+    </div>`;
+  }).join("");
+  $("fd-jobs").innerHTML = html + fdHelpHtml();
+}
+
+function fdHelpHtml() {
+  const h = fdHelpFor;
+  if (!h) return "";
+  const ua = navigator.userAgent, flag = (/Edg\//.test(ua) ? "edge" : "chrome") + "://flags/#unsafely-treat-insecure-origin-as-secure";
+  const body = !window.isSecureContext && /Chrome\//.test(ua)
+    ? `<div class="facts">The browser only lets a page write into a folder over https or on localhost, and this page is plain http on the LAN. A one-time setting allows it for this server:</div>
+      <ol class="facts">
+        <li>Open <code>${esc(flag)}</code> in a new tab (paste it into the address bar). <button class="small" data-fd="copy" data-text="${esc(flag)}">Copy</button></li>
+        <li>Add <code>${esc(location.origin)}</code> to the box, set it to <b>Enabled</b>, and press <b>Relaunch</b>.</li>
+        <li>Come back here and press Download again.</li>
+      </ol>`
+    : `<div class="facts">This browser can't save into a folder; Chrome and Edge can. Any browser can take it as one .zip, which can't resume.</div>`;
+  return `<div class="card"><div class="card-head"><span class="name">Download ${esc(h.p || "the whole share")}${h.extractedOnly ? " (extracted files)" : ""} into a folder</span>
+      <button class="small" data-fd="zip">Download as .zip instead</button> <button class="small" data-fd="close">Close</button></div>${body}</div>`;
+}
+
+$("fd-jobs").addEventListener("toggle", e => {
+  const d = e.target.closest && e.target.closest("details[data-fdfail]");
+  if (d) d.open ? fdOpen.add(d.dataset.fdfail) : fdOpen.delete(d.dataset.fdfail);
+}, true);
+$("fd-jobs").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-fd]");
+  if (!b) return;
+  const act = b.dataset.fd, job = fdJobs.find(j => j.id === b.dataset.id);
+  if (act === "copy") { b.textContent = await copyText(b.dataset.text) ? "Copied" : "Copy it by hand"; return; }
+  if (act === "zip" || act === "close") {
+    const h = fdHelpFor; fdHelpFor = null; fdRender();
+    if (act === "zip" && h) downloadZip(h.p, h.extractedOnly, banner);
+    return;
+  }
+  if (!job) return;
+  if (act === "stop") {
+    job.held = true;
+    if (job.ctl) job.ctl.abort(); else { job.state = "stopped"; fdStore.save(job); }
+    fdRender();
+  } else if (act === "continue") fdContinue(job);
+  else if (act === "forget") { fdJobs.splice(fdJobs.indexOf(job), 1); fdStore.drop(job.id); fdRender(); }
+});
+window.addEventListener("beforeunload", e => { if (fdJobs.some(j => j.ctl)) { e.preventDefault(); e.returnValue = ""; } });
+fdRestore();
+
 let uploading = false;
 async function uploadAll(dir, items) {
   if (uploading) { flMsg("An upload is already running; wait for it to finish.", true); return; }
@@ -863,6 +1211,7 @@ async function uploadAll(dir, items) {
   loadFiles(true); loadStorage(true);
 }
 $("fl-zip").onclick = () => downloadZip(curPath());
+$("fl-get").onclick = () => downloadFolder(curPath(), false, flMsg);
 async function uploadOne(file, rel, progress) {
   const q = `path=${enc(rel)}&size=${file.size}&mtime=${file.lastModified}`;
   for (let attempt = 0; ; attempt++) {
