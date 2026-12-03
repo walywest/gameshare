@@ -113,6 +113,8 @@ class Base(unittest.TestCase):
         return S.App(**kw)
 
     def tearDown(self):
+        # A build still queued would run after the fakes are gone, against the real nix.
+        self.drain()
         U.sticks = self.sticks
         for k, v in self.saved.items():
             if v is None:
@@ -338,6 +340,83 @@ class TestCacheFilter(Base):
         self.assertFalse(c.allowed_request("/nar/0jyx.nar", ""))
         self.assertFalse(c.allowed_request(f"/{system}.ls", ""))
         self.assertFalse(c.allowed_request(f"/log/{system}-x.drv", ""))
+
+
+class TestWifi(Base):
+    PSK = "N0t$the@real!one"
+
+    def test_kept_private(self):
+        self.assertEqual(self.app.set_wifi({"ssid": "Home Net", "psk": self.PSK}), {"ssid": "Home Net"})
+        f = self.app.state / "wifi.json"
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(f.read_text()), {"ssid": "Home Net", "psk": self.PSK})
+        self.assertNotIn(self.PSK, json.dumps(self.app.status()))
+        self.assertEqual(self.app.status()["wifi"], {"ssid": "Home Net"})
+        self.app.set_wifi({"ssid": ""})
+        self.assertEqual(json.loads(f.read_text()), {"ssid": "", "psk": ""})
+
+    def test_refused(self):
+        for ssid, psk in [("Home", "short"), ("Home", "x" * 64), ("Home", "pass\u00e9word"), ("Home", " leading space"),
+                          ("x" * 33, self.PSK), ('say "hi"', self.PSK), ("a;b", self.PSK), (" Home", self.PSK), ("a\nb", self.PSK)]:
+            with self.assertRaises(ValueError, msg=(ssid, psk)):
+                self.app.set_wifi({"ssid": ssid, "psk": psk})
+        self.assertFalse((self.app.state / "wifi.json").exists())
+        # a curly apostrophe, and a raw 64-hex key, are fine
+        self.assertEqual(self.app.set_wifi({"ssid": "Zineb\u2019s iPhone", "psk": "a" * 64})["ssid"], "Zineb\u2019s iPhone")
+
+    def test_only_the_stick_gets_the_password(self):
+        self.app.set_wifi({"ssid": "Home Net", "psk": self.PSK})
+        self.app.build_image()
+        self.drain()
+        self.install_plan()
+        by = {tuple(b["attrs"]): b["env"] for b in self.builds()}
+        self.assertEqual(by[("installer",)]["HOMELAB_WIFI_PSK"], self.PSK)
+        for attrs in (("follower",), ("follower", "follower-disko")):
+            self.assertEqual(by[attrs]["HOMELAB_WIFI_SSID"], "Home Net")
+            self.assertNotIn("HOMELAB_WIFI_PSK", by[attrs])
+        img = json.loads((self.app.state / "image.json").read_text())
+        self.assertEqual(img["wifi"], "Home Net")
+        self.assertNotIn(self.PSK, json.dumps(img))
+        self.assertIn("joins the Wi-Fi", "\n".join(self.app.image_log))
+
+    def test_no_wifi_no_env(self):
+        self.app.build_image()
+        self.drain()
+        self.assertTrue(all("HOMELAB_WIFI_SSID" not in b["env"] and "HOMELAB_WIFI_PSK" not in b["env"]
+                            for b in self.builds()))
+
+    def test_image_goes_stale(self):
+        self.app.build_image()
+        self.drain()
+        self.assertEqual(self.app.image_info()["stale"], "")
+        self.app.set_wifi({"ssid": "Home Net", "psk": self.PSK})
+        self.assertIn('doesn\'t know the Wi-Fi "Home Net"', self.app.image_info()["stale"])
+        self.app.build_image()
+        self.drain()
+        self.assertEqual(self.app.image_info()["stale"], "")
+        self.app.set_wifi({"ssid": "Home Net", "psk": "an0ther$pass"})
+        self.assertIn("the Wi-Fi changed", self.app.image_info()["stale"])
+        self.app.set_wifi({"ssid": ""})
+        self.assertIn("which was removed", self.app.image_info()["stale"])
+
+    def test_http(self):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/api/wifi"
+
+        def post(body):
+            req = urllib.request.Request(url, method="POST", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        self.assertEqual(post({"ssid": "Home Net", "psk": self.PSK}), (200, {"ssid": "Home Net"}))
+        code, r = post({"ssid": "Home Net", "psk": "short"})
+        self.assertEqual(code, 400)
+        self.assertIn("8 to 63", r["error"])
 
 
 class TestSticks(unittest.TestCase):

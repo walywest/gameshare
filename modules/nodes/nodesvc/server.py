@@ -5,6 +5,7 @@ server proxies it at /svc/nodes/.
   GET  /api/image/log               the image build's log
   GET  /api/image/iso               the stick's .iso, to write on another computer
   POST /api/image/build             build (or rebuild) the stick's image
+  POST /api/wifi                    {ssid, psk}: the Wi-Fi the stick joins without a cable ({} for none)
   POST /api/hello                   from a stick (stage "stick") or a follower
   POST /api/progress                from a stick, during its install
   POST /api/nodes/<name>/cancel     stop an install before it erases anything
@@ -100,6 +101,8 @@ def make_handler(app: App):
                 return self._run(lambda: app.progress(self._body()))
             if path == "/api/image/build":
                 return self._run(lambda: (app.build_image(), {"ok": True})[1])
+            if path == "/api/wifi":
+                return self._run(lambda: app.set_wifi(self._body()))
             m = NODE.match(path)
             if m and m.group(2) == "/cancel":
                 return self._run(lambda: (app.cancel(m.group(1)), {"ok": True})[1])

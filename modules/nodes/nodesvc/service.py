@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import collections
 import glob
+import hashlib
 import logging
 import os
 import re
@@ -99,10 +100,15 @@ class App:
         try:
             key = U.ensure_key(self.state)
             master = self.master()
+            wifi = self._wifi()
             env = {"HOMELAB_MASTER": master, "HOMELAB_CACHE_KEY": key,
-                   "HOMELAB_NODE": "node0", "HOMELAB_DISK": "/dev/sda"}
+                   "HOMELAB_NODE": "node0", "HOMELAB_DISK": "/dev/sda", **self._wifi_env(wifi)}
             say(f"The stick finds the homelab at {master}.")
-            (iso_dir,) = self.builder.build(["installer"], self.builder.roots / "image", env, say)
+            say(f'Without a cable, it joins the Wi-Fi "{wifi["ssid"]}".' if wifi["ssid"]
+                else "No Wi-Fi set: the stick needs a cable.")
+            # Only the stick gets the password; followers get it from the stick (install.sh).
+            stick_env = {**env, **({"HOMELAB_WIFI_PSK": wifi["psk"]} if wifi["ssid"] else {})}
+            (iso_dir,) = self.builder.build(["installer"], self.builder.roots / "image", stick_env, say)
             isos = sorted(glob.glob(os.path.join(iso_dir, "iso", "*.iso")))
             if not isos:
                 raise BuildError(f"no .iso in {iso_dir}")
@@ -112,7 +118,8 @@ class App:
             self.builder.build(["follower"], self.builder.roots / "template", env, say)
             iso = os.path.realpath(isos[0])
             image = {"iso": iso, "name": os.path.basename(iso), "size": os.path.getsize(iso),
-                     "built": time.time(), "master": master, "cacheKey": key}
+                     "built": time.time(), "master": master, "cacheKey": key,
+                     "wifi": wifi["ssid"], "wifiKey": self._wifi_key(wifi)}
             U.write_json(self.state / "image.json", image)
             with self.lock:
                 self.image = image
@@ -139,8 +146,46 @@ class App:
                         stale.append("the cache's key changed")
                 except Exception:
                     pass
+                wifi = self._wifi()
+                if self.image.get("wifiKey", "") != self._wifi_key(wifi):
+                    had = self.image.get("wifi", "")
+                    stale.append(f'it doesn\'t know the Wi-Fi "{wifi["ssid"]}"' if not had
+                                 else f'it still joins the Wi-Fi "{had}", which was removed' if not wifi["ssid"]
+                                 else "the Wi-Fi changed")
                 info["stale"] = "; ".join(stale)
             return info
+
+    # ── Wi-Fi ────────────────────────────────────────────────────────────────
+    # The network the stick joins when there's no cable, and the followers after it.
+    # Kept in <state>/wifi.json (0600); the API only ever gives out its name.
+    def _wifi(self) -> dict:
+        w = U.read_json(self.state / "wifi.json", {})
+        return {"ssid": str(w.get("ssid") or ""), "psk": str(w.get("psk") or "")}
+
+    @staticmethod
+    def _wifi_env(wifi: dict) -> dict:
+        return {"HOMELAB_WIFI_SSID": wifi["ssid"]} if wifi["ssid"] else {}
+
+    @staticmethod
+    def _wifi_key(wifi: dict) -> str:
+        """Tells whether the image was built for the Wi-Fi set now, without keeping the password."""
+        if not wifi["ssid"]:
+            return ""
+        return hashlib.sha256(f"{wifi['ssid']}\0{wifi['psk']}".encode()).hexdigest()[:16]
+
+    def wifi_info(self) -> dict:
+        return {"ssid": self._wifi()["ssid"]}
+
+    def set_wifi(self, body: dict) -> dict:
+        ssid, psk = str(body.get("ssid") or ""), str(body.get("psk") or "")
+        if ssid:
+            U.check_wifi(ssid, psk)
+        else:
+            psk = ""
+        with self.lock:
+            U.write_json(self.state / "wifi.json", {"ssid": ssid, "psk": psk}, mode=0o600)
+        log.info("Wi-Fi for the stick: %s", f'"{ssid}"' if ssid else "none")
+        return self.wifi_info()
 
     def image_file(self) -> str:
         """The built .iso, to download and write on another computer. Only the one
@@ -184,7 +229,7 @@ class App:
         lines: collections.deque[str] = collections.deque(maxlen=20)
         try:
             env = {"HOMELAB_MASTER": self.master(), "HOMELAB_CACHE_KEY": U.ensure_key(self.state),
-                   "HOMELAB_NODE": name, "HOMELAB_DISK": disk}
+                   "HOMELAB_NODE": name, "HOMELAB_DISK": disk, **self._wifi_env(self._wifi())}
             system, disko = self.builder.build(["follower", "follower-disko"],
                                                self.builder.roots / name, env, lines.append)
             err = ""
@@ -377,4 +422,5 @@ class App:
             sticks, sticks_error = [], str(e)
         return {"master": self.master(), "image": self.image_info(), "building": self.builder.busy,
                 "free": U.nix_free(), "minFree": self.min_free, "countdown": self.countdown, "sticks": sticks,
-                "sticksError": sticks_error, "nodes": self.node_list(), "cache": self.cache.info()}
+                "sticksError": sticks_error, "nodes": self.node_list(), "cache": self.cache.info(),
+                "wifi": self.wifi_info()}

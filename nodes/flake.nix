@@ -30,11 +30,17 @@
       cacheKey = env "HOMELAB_CACHE_KEY" ""; # public key of the master's package cache
       disk = env "HOMELAB_DISK" "/dev/sda"; # the disk the stick picked to erase
       keys = import ./keys.nix;
+      # The Wi-Fi the stick and followers join when there's no cable (none if empty).
+      # The password is only given to the stick's build (wifi-stick.nix).
+      wifi = {
+        ssid = env "HOMELAB_WIFI_SSID" "";
+        psk = env "HOMELAB_WIFI_PSK" "";
+      };
     };
     host = {nixpkgs.hostPlatform = "x86_64-linux";};
     follower = nixpkgs.lib.nixosSystem {
       specialArgs = args;
-      modules = [host disko.nixosModules.disko ./disk.nix ./common.nix ./follower.nix];
+      modules = [host disko.nixosModules.disko ./disk.nix ./common.nix ./follower.nix ./wifi-follower.nix];
     };
     installer = nixpkgs.lib.nixosSystem {
       specialArgs = args;
@@ -43,6 +49,7 @@
         "${nixpkgs}/nixos/modules/installer/cd-dvd/installation-cd-minimal.nix"
         ./common.nix
         ./installer.nix
+        ./wifi-stick.nix
       ];
     };
   in {

@@ -13,6 +13,7 @@
 # (writeShellApplication adds errexit, nounset and pipefail.)
 
 master=${HOMELAB_MASTER:?}
+wifi=${HOMELAB_WIFI:-}
 api="http://$master/svc/nodes/api"
 host=${master%%:*}
 mac="" ip="" step="start" shown=""
@@ -41,7 +42,11 @@ say "MyHomeLab follower installer" "" "This machine is going to join the homelab
 
 # ── network ──────────────────────────────────────────────────────────────────
 until route=$(ip -j route get "$host" 2>/dev/null) && [ -n "$(jq -r '.[0].prefsrc // empty' <<<"$route")" ]; do
-  note "Waiting for the network. Plug this machine into Ethernet."
+  if [ -n "$wifi" ]; then
+    note "Waiting for the network: Wi-Fi \"$wifi\", or an Ethernet cable."
+  else
+    note "Waiting for the network. Plug this machine into Ethernet."
+  fi
   sleep 5
 done
 dev=$(jq -r '.[0].dev' <<<"$route")
@@ -139,6 +144,11 @@ kill "$ticker" 2>/dev/null || true
 report installing "installing the bootloader" >/dev/null
 say "Installing the bootloader..."
 nixos-install --root /mnt --system "$system" --no-root-passwd --no-channel-copy
+# The follower's Wi-Fi password: on its disk, never in its store (wifi-follower.nix).
+if [ -e /etc/homelab-wifi.secrets ]; then
+  install -m 600 /etc/homelab-wifi.secrets /mnt/etc/homelab-wifi.secrets
+  say "Wi-Fi \"$wifi\" set up for the follower."
+fi
 
 report rebooting "installed; rebooting into $name" >/dev/null
 say "" "Installed. This machine is now $name." "Take the stick out: it reboots in 15 s."

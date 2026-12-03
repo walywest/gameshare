@@ -1369,6 +1369,8 @@ async function loadNodes() {
       <button class="small" id="nd-logbtn">${ndLogOpen ? "Hide the log" : "Show the log"}</button></div>
       <div class="facts">${img ? `${bytes(img.size)} · built ${ago(img.built * 1000)} ago · looks for the homelab at ${esc(img.master)}`
         : "About 1.5 GB in /nix/store, plus the packages followers are made of (most of them shared with this server)."}</div>
+      <div class="facts">${d.wifi && d.wifi.ssid ? `Without a cable, it joins the Wi-Fi <b>${esc(d.wifi.ssid)}</b>, and so do the followers it installs.`
+        : "No Wi-Fi set: the machine needs an Ethernet cable."} <button class="small" id="nd-wifi">${d.wifi && d.wifi.ssid ? "Change Wi-Fi" : "Set Wi-Fi"}</button></div>
       ${im.stale ? `<div class="msg err">Rebuild it before writing a stick: ${esc(im.stale)}.</div>` : ""}
       ${im.state === "failed" ? `<div class="msg err">The last build failed: ${esc(im.error)}</div>` : ""}
       ${lowSpace ? `<div class="msg err">Only ${bytes(d.free)} free in /nix/store; building needs ${bytes(d.minFree)}.</div>` : ""}</div>`;
@@ -1454,6 +1456,19 @@ $("nodes").addEventListener("click", async e => {
   const act = async (fn, ok) => { b.disabled = true; try { await fn(); ndMsg(ok || ""); } catch (err) { ndMsg(err.message, true); } loadNodes(); };
   if (b.id === "nd-build") return act(() => api("POST", ND + "/api/image/build", {}), "Building the image. It takes a while the first time.");
   if (b.id === "nd-logbtn") { ndLogOpen = !ndLogOpen; return loadNodes(); }
+  if (b.id === "nd-wifi") {
+    const cur = ndStatus && ndStatus.wifi ? ndStatus.wifi.ssid : "";
+    const ssid = prompt("The Wi-Fi network the stick joins when there's no cable (leave empty for none):", cur);
+    if (ssid === null) return;
+    let psk = "";
+    if (ssid.trim()) {
+      psk = prompt(`The password of "${ssid.trim()}". It goes onto the stick (anyone with the .iso can read it) ` +
+        "and onto each follower's disk, never into git.");
+      if (psk === null) return;
+    }
+    return act(() => api("POST", ND + "/api/wifi", { ssid: ssid.trim(), psk }),
+      ssid.trim() ? `Wi-Fi set to "${ssid.trim()}". Rebuild the image, then write the stick again.` : "Wi-Fi removed: machines need a cable.");
+  }
   if (b.id === "nd-writedone") { ndWrite = null; return loadNodes(); }
   if (b.dataset.ndwrite) {
     if (!nxFacts || !nxFacts.unlocked) {

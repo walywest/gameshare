@@ -6,6 +6,7 @@
   lib,
   pkgs,
   master,
+  wifi,
   ...
 }: let
   install = pkgs.writeShellApplication {
@@ -44,7 +45,10 @@ in {
     wantedBy = ["multi-user.target"];
     wants = ["network-online.target"];
     after = ["network-online.target" "systemd-user-sessions.service"];
-    environment.HOMELAB_MASTER = master;
+    environment = {
+      HOMELAB_MASTER = master;
+      HOMELAB_WIFI = wifi.ssid;
+    };
     serviceConfig = {
       ExecStart = lib.getExe install;
       StandardInput = "tty-force";

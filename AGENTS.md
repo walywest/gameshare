@@ -40,6 +40,8 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   installer.nix    the stick: NixOS's minimal ISO + homelab-install on tty1
   install.sh       homelab-install: hello -> plan -> countdown -> disko -> nix copy -> nixos-install
   follower.nix     a follower: NFS export of /srv/share, hello timer, never sleeps, weekly nix.gc
+  wifi-stick.nix, wifi-follower.nix  Wi-Fi without a cable (see "Followers": Wi-Fi)
+  tests/wifi.nix   NixOS VM tests of both, with simulated radios
   disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
   common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
 modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
@@ -147,6 +149,7 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
   - `HOMELAB_MASTER`: host:port of the page as followers reach it (the default route's source address, `:8080`).
   - `HOMELAB_CACHE_KEY`: the cache's public key.
   - `HOMELAB_NODE`, `HOMELAB_DISK`: the follower's name and target disk.
+  - `HOMELAB_WIFI_SSID` (every build) and `HOMELAB_WIFI_PSK` (the stick's build only): the Wi-Fi, from `<share>/.nodes/wifi.json`.
 
   On the box, `NODES_NIXPKGS=flake:nixpkgs` (in `homelab.json`) overrides the input with the system's own nixpkgs, so a follower is made of what the master already has. Without it, builds use `nodes/flake.lock`.
 - **Build image:** the ISO, plus a template follower whose closure brings in the shared packages. A machine's own build then takes seconds. It refuses with less than 8 GB free (`NODES_MIN_FREE`).
@@ -174,6 +177,10 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
   - **Or elsewhere:** `GET /svc/nodes/api/image/iso` downloads the image (only the `.iso` under the `roots/image` GC root) for balenaEtcher or Rufus in DD mode.
   - **Booting it:** UEFI only is fine. Secure Boot must be off (nothing is signed); a firmware that refuses the loader often just returns to its boot menu.
 - **Changing the stick or the master** (`installer.nix`, `install.sh`, `common.nix`, the box's address, the cache key) needs **Rebuild** on the page. The image card says when it's out of date. Followers already installed keep their system; they don't update from the master yet.
+- **Wi-Fi** (`POST /svc/nodes/api/wifi {ssid, psk}`; the API only ever returns the name):
+  - **The stick** (`wifi-stick.nix`) gets a NetworkManager profile (the installer profile runs NetworkManager), so a cable works as before. The password is in its store, and so in the master's store and the downloadable `.iso`: the owner accepted that ("not that much of a secret", 2026-12-03).
+  - **The follower** (`wifi-follower.nix`) gets wpa_supplicant with `secretsFile = /etc/homelab-wifi.secrets` and `pskRaw = "ext:psk_homelab"`. `install.sh` copies that file from the stick onto the disk, and a tmpfiles `z` rule hands it to the `wpa_supplicant` user at boot. So the follower's system, and the cache serving it, never hold the password. Without a Wi-Fi card, wpa_supplicant just waits.
+  - **Tested** with `mac80211_hwsim` in NixOS test VMs (`nodes/tests/wifi.nix`, see Testing; an AP in its own netns with hostapd and dnsmasq): the follower and the stick each associate, get a lease and ping, with a password holding `$ @ ! \`. Not yet on real hardware.
 - **Never boot a real machine off the stick as a test,** and never write a real stick, unless the owner is there for it. Rehearse in QEMU (Testing).
 
 ## Rules (each was learned the hard way)
@@ -202,6 +209,14 @@ devenv shell --no-tui --no-reload -- bash -c 'cd modules/fitfast && python -m un
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/nixos && python -m unittest discover tests'
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/nodes && python -m unittest discover tests'
 ```
+
+**Followers' Wi-Fi** (simulated radios, about 4 minutes; both must pass):
+
+```sh
+nix build --impure -L -f nodes/tests/wifi.nix follower stick --no-link
+```
+
+Gotchas: NixOS test VMs force `networking.wireless.enable` off (`mkVMOverride`, priority 10), so the test overrides it at priority 5. `wpa_cli` can't reach the hardened wpa_supplicant's socket there; check with `iw dev wlan1 link` and the journal.
 
 **Rehearsing a follower install** (WSL has KVM; `nix build nixpkgs#qemu_kvm nixpkgs#OVMF.fd`):
 
@@ -276,7 +291,7 @@ That's how the first homelab rollout was verified (2026-11-10).
   - **Not yet:**
     - real hardware;
     - writing a real stick: `usb_write` is tested only with fake `dd`, `findmnt` and `umount` (its checks were dry-run read-only on the box's stick), so the first real stick should be written with the owner there;
-    - machines that only have Wi-Fi: the stick needs a cable;
+    - Wi-Fi on real hardware (rehearsed with simulated radios only);
     - building the image on the box itself, the first time with `flake:nixpkgs`;
     - phase 2 (mounting and pooling).
 - Ideas that weren't asked for: a gs FitFast pane (the owner chose the page instead), and auth for any internet exposure (the owner said LAN only "for now").

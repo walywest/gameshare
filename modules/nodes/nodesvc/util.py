@@ -40,12 +40,35 @@ def tool(name: str) -> str:
     return name
 
 
-def write_json(path: Path, data) -> None:
-    """Written whole or not at all."""
+def write_json(path: Path, data, mode: int = 0o644) -> None:
+    """Written whole or not at all; with mode, readable only as it says from the start."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=1))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(data, indent=1))
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
+
+
+def check_wifi(ssid: str, psk: str) -> None:
+    """A network the stick (NetworkManager) and followers (wpa_supplicant) can both
+    be given: WPA2-Personal (or WPA2/WPA3 mixed), a name of up to 32 bytes, an 8-63 character
+    passphrase (or 64 hex digits)."""
+    if not 1 <= len(ssid.encode()) <= 32:
+        raise ValueError("the network name must be 1 to 32 bytes")
+    if any(ord(c) < 32 or ord(c) == 127 for c in ssid) or any(c in ssid for c in '"\\;'):
+        raise ValueError('a network name with control characters, ", \\ or ; isn\'t supported')
+    if ssid != ssid.strip(" "):
+        raise ValueError("a network name starting or ending with a space isn't supported")
+    if len(psk) == 64 and all(c in "0123456789abcdefABCDEF" for c in psk):
+        return
+    if not 8 <= len(psk) <= 63:
+        raise ValueError("the password must be 8 to 63 characters")
+    if any(not 32 <= ord(c) <= 126 for c in psk):
+        raise ValueError("the password can only hold printable ASCII characters")
+    if psk != psk.strip(" "):
+        raise ValueError("a password starting or ending with a space isn't supported")
 
 
 def read_json(path: Path, default):
