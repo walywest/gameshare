@@ -15,7 +15,8 @@
 # set by hand (users are mutable), never in the store.
 #
 # The follower's job doesn't change: sleep stays masked, the lid is ignored, and
-# the Wi-Fi stays on wpa_supplicant (no NetworkManager, so nm-applet shows nothing).
+# the Wi-Fi joins the homelab's network by itself (wifi-follower.nix: NetworkManager,
+# as on the master, so it can join others too).
 {
   lib,
   pkgs,
@@ -50,12 +51,26 @@
       };
     }
     else null;
+  # The master's home/services.nix: the Super+N Wi-Fi picker draws with rofi.
+  dmenuConf = pkgs.writeText "networkmanager-dmenu.ini" ''
+    [dmenu]
+    dmenu_command = rofi
+    rofi_highlight = True
+    compact = True
+  '';
 in
   lib.mkIf (desktop != "") {
+    # ~/Downloads is a folder on the data disk (/srv/share), mounted in place so
+    # sandboxed apps (the Firefox Flatpak) see it as a plain folder.
+    fileSystems."${home}/Downloads" = {
+      device = "/srv/share/${user}/Downloads";
+      fsType = "none";
+      options = ["bind" "nofail" "x-systemd.requires-mounts-for=/srv/share"];
+    };
     users.users.${user} = {
       isNormalUser = true;
       uid = 1000;
-      extraGroups = ["wheel" "video" "audio" "input"];
+      extraGroups = ["wheel" "video" "audio" "input" "networkmanager"];
     };
     # As on the master: a getty login on tty1 starts Hyprland.
     programs.bash.loginShellInit = ''
@@ -69,6 +84,12 @@ in
         "L+ ${home}/.config/hypr - - - - ${hypr}"
         "L+ ${home}/.config/foot - - - - ${src "foot"}"
         "L+ ${home}/.config/waybar - - - - ${src "waybar"}"
+        "d ${home}/.config/networkmanager-dmenu 0755 ${user} users -"
+        "L+ ${home}/.config/networkmanager-dmenu/config.ini - - - - ${dmenuConf}"
+        # Downloads live on the data disk: the system partition is small.
+        "d /srv/share/${user} 0755 ${user} users -"
+        "d /srv/share/${user}/Downloads 0755 ${user} users -"
+        "d ${home}/Downloads 0755 ${user} users -"
       ]
       ++ lib.optionals (paper != null) [
         "d ${home}/${dirOf paper.rel} 0755 ${user} users -"
@@ -93,6 +114,8 @@ in
       hyprland-qt-support
       hyprpolkitagent
       wl-clipboard
+      networkmanagerapplet # nm-applet (started by hyprland.lua)
+      networkmanager_dmenu # Super+N
       gnome-themes-extra
       adwaita-icon-theme
       adwaita-qt

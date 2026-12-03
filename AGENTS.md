@@ -43,6 +43,8 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   wifi-stick.nix, wifi-follower.nix  Wi-Fi without a cable (see "Followers": Wi-Fi)
   tests/wifi.nix   NixOS VM tests of both, with simulated radios
   desktop.nix      the master's desktop on a follower (HOMELAB_DESKTOP=<master's nix-config>): its Hyprland files and packages
+  mission.nix      mission mode (HOMELAB_MISSION=1): the follower runs the homelab (page + FitFast) while the master is out of sight
+  mission/pack.sh  on the master: packs the deployed server, FitFast, its venv and browser into a bundle the cache serves
   disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
   common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
 modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
@@ -182,6 +184,12 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
   - **The stick** (`wifi-stick.nix`) gets a NetworkManager profile (the installer profile runs NetworkManager), so a cable works as before. The password is in its store, and so in the master's store and the downloadable `.iso`: the owner accepted that ("not that much of a secret", 2026-12-03).
   - **The follower** (`wifi-follower.nix`) gets wpa_supplicant with `secretsFile = /etc/homelab-wifi.secrets` and `pskRaw = "ext:psk_homelab"`. `install.sh` copies that file from the stick onto the disk, and a tmpfiles `z` rule hands it to the `wpa_supplicant` user at boot. So the follower's system, and the cache serving it, never hold the password. Without a Wi-Fi card, wpa_supplicant just waits.
   - **Tested** with `mac80211_hwsim` in NixOS test VMs (`nodes/tests/wifi.nix`, see Testing; an AP in its own netns with hostapd and dnsmasq): the follower and the stick each associate, get a lease and ping, with a password holding `$ @ ! \`. Not yet on real hardware.
+- **Mission mode** (`mission.nix`, node1 since 2026-12-03; the owner chose FitFast and the page only, an automatic start, and downloads that stay on the follower):
+  - `homelab-mission-watch.timer` checks `http://<master>/api/version` every 30 s. Out of sight for 2 checks on another network, or 20 (10 min, longer than the master's 05:00 reboot) on the home SSID: it starts `homelab-mission.service`, the bundle's Go server on :8080 with FitFast, sharing `/srv/share`. Back in sight, it stops once FitFast's `busy` list is empty.
+  - `mission status|start|stop|install <bundle>` (root). `start` holds it up until `stop`; `stop` away from home pauses the automatic start until it's home again.
+  - The bundle: `nodes/mission/pack.sh` on the master (as root) packs the running `game-share-cd`, `modules/fitfast` at HEAD with a FitFast-only `homelab.json` (no devenv), the venv, the active Camoufox build (with its `.0.5_FLAG`, or camoufox tries to wipe the folder), and devenv's environment trimmed to what FitFast runs. It roots the bundle and its store paths as `roots/mission*`, so the cache serves them. `mission install` copies them from the cache only and unpacks onto the data disk (`/srv/share/.mission`); `~/.cache/camoufox` links there. The venv's wheels run through nix-ld.
+  - Packs only what's deployed: after a FitFast change, pack again and `mission install` on the follower.
+- **Desktop and mission builds are by hand for now.** The nodes service doesn't pass `HOMELAB_DESKTOP` or `HOMELAB_MISSION`, so Rebuild or Retry for node1 on the page would build it without them. node1's own builds ran on the master with `--option substituters ""` (nothing from the internet), then a switch job on node1 that copies from the cache only and rolls back if the network is gone afterwards.
 - **Never boot a real machine off the stick as a test,** and never write a real stick, unless the owner is there for it. Rehearse in QEMU (Testing).
 
 ## Rules (each was learned the hard way)

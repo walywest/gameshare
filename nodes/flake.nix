@@ -34,6 +34,8 @@
       # The password is only given to the stick's build (wifi-stick.nix).
       # The master's NixOS config, for its desktop on the follower (desktop.nix); none if empty.
       desktop = env "HOMELAB_DESKTOP" "";
+      # "1": mission mode, the homelab here when the master is out of sight (mission.nix).
+      mission = env "HOMELAB_MISSION" "";
       wifi = {
         ssid = env "HOMELAB_WIFI_SSID" "";
         psk = env "HOMELAB_WIFI_PSK" "";
@@ -42,7 +44,7 @@
     host = {nixpkgs.hostPlatform = "x86_64-linux";};
     follower = nixpkgs.lib.nixosSystem {
       specialArgs = args;
-      modules = [host disko.nixosModules.disko ./disk.nix ./common.nix ./follower.nix ./wifi-follower.nix ./desktop.nix];
+      modules = [host disko.nixosModules.disko ./disk.nix ./common.nix ./follower.nix ./wifi-follower.nix ./desktop.nix ./mission.nix];
     };
     installer = nixpkgs.lib.nixosSystem {
       specialArgs = args;
