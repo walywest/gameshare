@@ -42,6 +42,7 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   follower.nix     a follower: NFS export of /srv/share, hello timer, never sleeps, weekly nix.gc
   wifi-stick.nix, wifi-follower.nix  Wi-Fi without a cable (see "Followers": Wi-Fi)
   tests/wifi.nix   NixOS VM tests of both, with simulated radios
+  desktop.nix      the master's desktop on a follower (HOMELAB_DESKTOP=<master's nix-config>): its Hyprland files and packages
   disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
   common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
 modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
