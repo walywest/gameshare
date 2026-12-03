@@ -277,7 +277,8 @@ class Activation(Base):
 
 class UsbWrite(Base):
     """Writing the follower stick. The fake dd copies into a file and never opens
-    the device; the devices named don't exist."""
+    the device; the devices named don't exist. The fake findmnt and umount keep
+    the stick's mounts in files, one per partition."""
 
     DEV = "/dev/sdzz"
 
@@ -291,35 +292,81 @@ class UsbWrite(Base):
         p = mock.patch.object(S, "STORE", self.nixstore)
         p.start()
         self.addCleanup(p.stop)
+        (t / "mnt").mkdir()
         self.disk(tran="usb", mount=None)
-        script(self.bin / "lsblk", f'''
+        script(self.bin / "lsblk", f"""
 case "$*" in
   *-J*) cat {t}/lsblk.json ;;
   *TYPE,TRAN*) cat {t}/typetran ;;
-  *MOUNTPOINT*) cat {t}/mounts ;;
+  *PATH*) printf '%s\\n' {self.DEV} {self.DEV}1 ;;
+  *TYPE*) cat {t}/types ;;
 esac
-''')
-        script(self.bin / "dd", f'''
+""")
+        script(self.bin / "findmnt", f"""
+prev=; for a; do [ "$prev" = -S ] && src="$a"; prev="$a"; done
+f={t}/mnt/$(basename "$src"); [ -s "$f" ] || exit 1; cat "$f"
+""")
+        script(self.bin / "umount", f"""
+echo "$*" >> {t}/umounted
+[ -e {t}/busy ] && exit 32
+for a; do last="$a"; done; rm -f {t}/mnt/$(basename "$last")
+""")
+        script(self.bin / "blockdev", "exit 0\n")
+        script(self.bin / "dd", f"""
 for a in "$@"; do case "$a" in if=*) i="${{a#if=}}";; of=*) echo "$a" > {t}/dd-of;; esac; done
+if [ "$i" = {self.DEV} ]; then cat {t}/written; exit 0; fi
 cp "$i" {t}/written
-''')
+if [ -e {t}/corrupt ]; then printf BAD > {t}/written; fi
+""")
 
-    def disk(self, tran="usb", mount=None, type_="disk", size=32 << 30):
-        child = {"path": self.DEV + "1", "type": "part", "mountpoint": mount}
+    def disk(self, tran="usb", mount=None, type_="disk", size=32 << 30, inner="part", root_mount="same"):
+        """The stick as lsblk shows it to the unit, and its mounts as the root job finds them."""
+        child = {"path": self.DEV + "1", "type": inner, "mountpoints": [mount]}
         (self.tmp / "lsblk.json").write_text(json.dumps({"blockdevices": [
             {"path": self.DEV, "type": type_, "tran": tran, "size": size, "vendor": "SanDisk",
-             "model": "Ultra", "mountpoint": None, "children": [child]}]}))
+             "model": "Ultra", "mountpoints": [None], "children": [child]}]}))
         (self.tmp / "typetran").write_text(f"{type_} {tran}\n")
-        (self.tmp / "mounts").write_text("\n" + (mount or "") + "\n")
+        (self.tmp / "types").write_text(f"{type_}\n{inner}\n")
+        seen = mount if root_mount == "same" else root_mount
+        (self.tmp / "mnt" / "sdzz1").write_text(seen + "\n" if seen else "")
+
+    def run_job(self):
+        job = S.usb_write(self.root, self.DEV, str(self.iso))
+        return S.JOBS.view(job["id"])
 
     def test_writes_the_image(self):
-        job = S.usb_write(self.root, self.DEV, str(self.iso))
-        v = S.JOBS.view(job["id"])
+        v = self.run_job()
         self.assertEqual(v["state"], "done", v["log"])
         self.assertIn("SanDisk Ultra", v["title"])
         self.assertEqual((self.tmp / "written").read_bytes(), self.iso.read_bytes())
         self.assertEqual((self.tmp / "dd-of").read_text().strip(), f"of={self.DEV}")
+        self.assertIn("reads back the same", v["log"])
         self.assertIn("the stick is ready", v["log"])
+        self.assertFalse((self.tmp / "umounted").exists())
+
+    def test_unmounts_the_desktops_mount(self):
+        """The server's desktop mounts every stick plugged in: the write takes that down itself."""
+        self.disk(mount="/run/media/dumbledoor/NIXOS-GRAPH")
+        v = self.run_job()
+        self.assertEqual(v["state"], "done", v["log"])
+        self.assertEqual((self.tmp / "umounted").read_text().split(), ["-A", self.DEV + "1"])
+        self.assertIn("Unmounting", v["log"])
+        self.assertEqual((self.tmp / "written").read_bytes(), self.iso.read_bytes())
+
+    def test_a_busy_mount_stops_it(self):
+        self.disk(mount="/run/media/dumbledoor/STICK")
+        (self.tmp / "busy").touch()
+        v = self.run_job()
+        self.assertEqual(v["state"], "failed")
+        self.assertIn("Couldn't unmount", v["log"])
+        self.assertFalse((self.tmp / "written").exists())
+
+    def test_a_bad_stick_fails_the_check(self):
+        (self.tmp / "corrupt").touch()
+        v = self.run_job()
+        self.assertEqual(v["state"], "failed")
+        self.assertIn("doesn't read back the same", v["log"])
+        self.assertNotIn("the stick is ready", v["log"])
 
     def test_refuses_before_asking_root(self):
         cases = [("/dev/nvme0n1", str(self.iso), "USB stick"),
@@ -334,10 +381,15 @@ cp "$i" {t}/written
         self.disk(tran="sata")
         with self.assertRaises(S.ActionError):
             S.usb_write(self.root, self.DEV, str(self.iso))
-        self.disk(mount="/run/media/x/STICK")
+        for mount in ("/srv/data", "[SWAP]", "/", "/run/medias/x"):
+            self.disk(mount=mount)
+            with self.assertRaises(S.ActionError) as e:
+                S.usb_write(self.root, self.DEV, str(self.iso))
+            self.assertIn("not a desktop's mount", str(e.exception))
+        self.disk(inner="crypt")
         with self.assertRaises(S.ActionError) as e:
             S.usb_write(self.root, self.DEV, str(self.iso))
-        self.assertIn("mounted", str(e.exception))
+        self.assertIn("crypt", str(e.exception))
         self.disk(size=100)
         with self.assertRaises(S.ActionError) as e:
             S.usb_write(self.root, self.DEV, str(self.iso))
@@ -347,15 +399,24 @@ cp "$i" {t}/written
     def test_root_checks_again(self):
         """Between the check and the write, the stick was swapped for another disk."""
         (self.tmp / "typetran").write_text("disk sata\n")
-        job = S.usb_write(self.root, self.DEV, str(self.iso))
-        v = S.JOBS.view(job["id"])
+        v = self.run_job()
         self.assertEqual(v["state"], "failed")
         self.assertIn("not a whole USB disk", v["log"])
+
+    def test_root_refuses_a_mount_it_didnt_expect(self):
+        """By the time root looks, the stick is mounted somewhere that isn't a desktop's automount."""
+        self.disk(mount=None, root_mount="/srv/data")
+        v = self.run_job()
+        self.assertEqual(v["state"], "failed")
+        self.assertIn("not a desktop's mount", v["log"])
+        self.assertFalse((self.tmp / "umounted").exists())
         self.assertFalse((self.tmp / "written").exists())
-        (self.tmp / "typetran").write_text("disk usb\n")
-        (self.tmp / "mounts").write_text("/mnt\n")
-        v = S.JOBS.view(S.usb_write(self.root, self.DEV, str(self.iso))["id"])
-        self.assertIn("something mounted", v["log"])
+
+    def test_root_refuses_crypt(self):
+        (self.tmp / "types").write_text("disk\npart\ncrypt\n")
+        v = self.run_job()
+        self.assertEqual(v["state"], "failed")
+        self.assertIn("more than plain partitions", v["log"])
         self.assertFalse((self.tmp / "written").exists())
 
 

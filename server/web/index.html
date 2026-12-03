@@ -17,10 +17,47 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-main { max-width: 960px; margin: 0 auto; padding: 20px 16px 60px; }
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 18px; }
-h1 { font-size: 22px; margin: 0; flex: 1; }
-h2 { font-size: 17px; margin: 0 0 12px; }
+/* layout: a sidebar of pages, one page shown at a time (#/<page>) */
+.app { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100vh; }
+.side { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 16px; padding: 18px 10px;
+  background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; }
+.brand { font-size: 18px; font-weight: 700; padding: 0 10px; }
+.nav { display: flex; flex-direction: column; gap: 2px; }
+.nav a { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; color: var(--text);
+  text-decoration: none; font-size: 14px; }
+.nav a:hover { background: var(--code); }
+.nav a.on { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+.nav .ic { display: inline-flex; width: 18px; height: 18px; opacity: .8; }
+.nav .ic svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.nav a.on .ic { opacity: 1; }
+.nav .count { margin-left: auto; font-size: 11px; font-weight: 700; min-width: 20px; text-align: center; padding: 1px 6px;
+  border-radius: 99px; background: var(--track); color: var(--text); }
+.nav .count:empty { display: none; }
+.nav .count.warn { background: var(--warn); color: #fff; } .nav .count.bad { background: var(--bad); color: #fff; }
+.side-foot { margin-top: auto; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 0 10px; }
+main { max-width: 1040px; width: 100%; margin: 0 auto; padding: 24px 24px 60px; }
+.page:not(.on) { display: none; }
+h1 { font-size: 22px; margin: 0; }
+h2 { font-size: 21px; margin: 0 0 12px; }
+section#overview { background: none; border: 0; padding: 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+a.tile { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  color: var(--text); text-decoration: none; }
+a.tile:hover { border-color: var(--accent); }
+.tile .t { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.tile .t .badge { margin-left: auto; }
+.tile .v { font-size: 21px; font-weight: 650; margin-top: 6px; overflow-wrap: anywhere; }
+.tile .s { font-size: 13px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+@media (max-width: 820px) {
+  .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .side { z-index: 5; height: auto; flex-direction: row; align-items: center; gap: 8px; padding: 8px;
+    border-right: 0; border-bottom: 1px solid var(--border); overflow: visible; }
+  .brand { display: none; }
+  .nav { flex-direction: row; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .nav a { white-space: nowrap; padding: 6px 10px; }
+  .side-foot { margin: 0; flex-direction: row; } .side-foot .meta { display: none; }
+  main { padding: 16px 12px 60px; }
+}
 .meta { color: var(--muted); font-size: 13px; }
 section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 18px; }
 button { font: inherit; padding: 7px 13px; border-radius: 7px; border: 1px solid var(--border);
@@ -94,27 +131,46 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
 </style>
 </head>
 <body>
-<main>
-  <header>
-    <h1>Homelab</h1>
+<div class="app">
+<aside class="side">
+  <div class="brand">Homelab</div>
+  <nav class="nav" id="nav">
+    <a href="#/overview" data-page="overview"><span class="ic"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Overview<span class="count" id="nc-overview"></span></a>
+    <a href="#/files" data-page="files"><span class="ic"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>Files<span class="count" id="nc-files"></span></a>
+    <a href="#/transfers" data-page="transfers"><span class="ic"><svg viewBox="0 0 24 24"><path d="M7 20V4M3 8l4-4 4 4M17 4v16M13 16l4 4 4-4"/></svg></span>Transfers<span class="count" id="nc-transfers"></span></a>
+    <a href="#/downloads" data-page="downloads"><span class="ic"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg></span>Downloads<span class="count" id="nc-downloads"></span></a>
+    <a href="#/storage" data-page="storage"><span class="ic"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg></span>Storage<span class="count" id="nc-storage"></span></a>
+    <a href="#/followers" data-page="followers"><span class="ic"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="9" height="7" rx="1.5"/><rect x="13" y="13" width="9" height="7" rx="1.5"/><path d="M6.5 11v4.5H13M17.5 13V8.5H11"/></svg></span>Followers<span class="count" id="nc-followers"></span></a>
+    <a href="#/services" data-page="services"><span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg></span>Services<span class="count" id="nc-services"></span></a>
+    <a href="#/nixos" data-page="nixos"><span class="ic"><svg viewBox="0 0 24 24"><path d="M12 2v20M3.3 7l17.4 10M3.3 17 20.7 7M9 3.5l3 2 3-2M9 20.5l3-2 3 2"/></svg></span>NixOS<span class="count" id="nc-nixos"></span></a>
+  </nav>
+  <div class="side-foot">
     <span class="meta" id="meta">connecting…</span>
-    <button class="primary" id="update">Pull &amp; reconcile</button>
-  </header>
+    <button class="primary small" id="update">Pull &amp; reconcile</button>
+  </div>
+</aside>
+<main>
   <div class="banner" id="banner" hidden></div>
+  <div class="banner" id="nx-pending" hidden></div>
 
-  <section id="storage">
+  <section id="overview" class="page" data-page="overview">
+    <h2>Overview</h2>
+    <div class="tiles" id="ov-tiles"></div>
+  </section>
+
+  <section id="storage" class="page" data-page="storage">
     <h2>Storage</h2>
     <div id="st-body" class="empty">Loading…</div>
   </section>
 
-  <section id="transfers">
+  <section id="transfers" class="page" data-page="transfers">
     <h2>Transfers</h2>
     <div class="meta">Uploads and downloads moving through the server right now. gs keeps its own queue on the WSL machine; an item shows here once it's moving.</div>
     <div id="fd-jobs"></div>
     <div id="tr-body"></div>
   </section>
 
-  <section id="files">
+  <section id="files" class="page" data-page="files">
     <h2>Files</h2>
     <div class="crumbs" id="fl-crumbs"></div>
     <div class="row">
@@ -136,13 +192,13 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
       a server restart and a closed tab: files already there are kept, and half-done ones carry on. "as .zip" works in any browser but can't resume.</div>
   </section>
 
-  <section>
+  <section id="services-page" class="page" data-page="services">
     <h2>Services</h2>
     <div class="meta">Declared in <code>homelab.json</code>. The server keeps each one running and restarts it when its files change.</div>
     <div id="services"></div>
   </section>
 
-  <section id="fitfast">
+  <section id="fitfast" class="page" data-page="downloads">
     <h2>Downloads</h2>
     <div class="meta">Paste links, or a whole page of text with links in it. The server gets past Cloudflare itself:
       a Chrome fingerprint first, a stealth browser if that's refused. Supported: <b id="ff-hosts">FitGirl pages, FuckingFast, BuzzHeavier</b>.</div>
@@ -165,7 +221,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <div id="ff-games"></div>
   </section>
 
-  <section id="nodes">
+  <section id="nodes" class="page" data-page="followers">
     <h2>Followers</h2>
     <div class="meta" id="nd-facts">Checking…</div>
     <div class="meta" style="margin-top:6px">A follower is another machine on this network that lends its disk to the homelab.
@@ -180,10 +236,9 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <div id="nd-nodes"></div>
   </section>
 
-  <section id="nixos">
+  <section id="nixos" class="page" data-page="nixos">
     <h2>NixOS</h2>
     <div class="meta" id="nx-facts">Checking…</div>
-    <div class="banner" id="nx-pending" hidden></div>
     <div id="nx-lock" hidden>
       <div class="row">
         <input type="password" id="nx-pw" placeholder="Root password" autocomplete="current-password">
@@ -250,6 +305,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     </div>
   </section>
 </main>
+</div>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -388,12 +444,13 @@ async function waitRestart(to, lines) {
 // ── FitFast ──────────────────────────────────────────────────────────────────
 const ffMsg = (t, err) => { $("ff-msg").textContent = t || ""; $("ff-msg").className = "msg" + (err ? " err" : ""); };
 const gameClass = { done: "s-ok", downloading: "s-warn", scraping: "s-warn", extracting: "s-warn", queued: "s-muted", paused: "s-muted", failed: "s-bad" };
-let ffBusy = false, limitTouched = false;
+let ffBusy = false, ffSpeed = 0, ffDown = false, limitTouched = false;
 
 async function loadFitFast() {
   let status, d;
   try { [status, d] = await Promise.all([api("GET", FF + "/api/status"), api("GET", FF + "/api/downloads")]); }
-  catch (e) { $("ff-status").textContent = "FitFast isn't available: " + e.message; $("ff-games").innerHTML = ""; ffBusy = false; return; }
+  catch (e) { $("ff-status").textContent = "FitFast isn't available: " + e.message; $("ff-games").innerHTML = ""; ffBusy = false; ffDown = true; return; }
+  ffDown = false;
   const bits = [];
   if (status.browser && status.browser.installing) bits.push("Installing the stealth browser: " + (status.browser.status || "starting") + ". Links still resolve without it.");
   else if (status.browser && status.browser.error) bits.push("Browser install failed: " + status.browser.error);
@@ -402,6 +459,7 @@ async function loadFitFast() {
   $("ff-status").textContent = bits.join(" ");
   if (status.hosts) $("ff-hosts").textContent = status.hosts.join(", ");
   if (!limitTouched) $("ff-limit").value = d.limit_mbps || 0;
+  ffSpeed = d.speed || 0;
   $("ff-speed").textContent = d.speed ? "Now " + bytes(d.speed) + "/s" : "";
   ffBusy = d.games.some(g => ["downloading", "scraping", "extracting"].includes(g.state));
   ffGames = d.games;
@@ -710,12 +768,13 @@ document.addEventListener("click", async e => {
 $("st-body").addEventListener("click", e => { const a = e.target.closest("[data-go]"); if (a) go(a.dataset.go); });
 
 // ── transfers ────────────────────────────────────────────────────────────────
-let lastSeen = new Map(), trActive = false;
+let lastSeen = new Map(), trActive = false, trList = [];
 async function loadTransfers() {
   let d;
   try { d = await api("GET", "/api/transfers"); } catch { trActive = false; return; }
   const now = Date.now(), seen = new Map();
   trActive = d.transfers.length > 0;
+  trList = d.transfers;
   if (!trActive) { $("tr-body").innerHTML = `<div class="empty" style="margin-top:10px">Nothing is transferring right now.</div>`; lastSeen = seen; return; }
   let html = "";
   for (const t of d.transfers) {
@@ -742,9 +801,12 @@ async function loadTransfers() {
 
 // ── files ────────────────────────────────────────────────────────────────────
 const enc = encodeURIComponent;
-const curPath = () => decodeURIComponent(location.hash.replace(/^#\/?/, "")).replace(/\/+$/, "");
+const hashRest = () => location.hash.replace(/^#\/?/, "");
+// #/files/<folder>: the folder Files shows.
+const curPath = () => { const h = hashRest(); return h === "files" || h.startsWith("files/")
+  ? decodeURIComponent(h.slice(6)).replace(/\/+$/, "") : ""; };
 const join = (a, b) => a ? a + "/" + b : b;
-function go(p) { location.hash = "#/" + p.split("/").map(enc).join("/"); }
+function go(p) { location.hash = "#/files" + (p ? "/" + p.split("/").map(enc).join("/") : ""); }
 const flMsg = (t, err) => { $("fl-msg").textContent = t || ""; $("fl-msg").className = "msg" + (err ? " err" : ""); };
 let flKey = "";
 
@@ -783,7 +845,13 @@ async function loadFiles(force) {
         <td class="act">${f.dir ? `<button class="small" data-get="${esc(rel)}" title="Downloads the folder into a folder you pick on this computer">Download</button> ` : `<a class="btn" href="/dl?path=${enc(rel)}" download>Download</a> `}<button class="small" data-del="${esc(rel)}" data-dir="${f.dir ? 1 : ""}">Delete</button></td></tr>`;
     }).join("")}</table>`;
 }
-window.addEventListener("hashchange", () => { flMsg(""); loadFiles(true); });
+window.addEventListener("hashchange", () => {
+  const was = page;
+  if (!showPage()) return;
+  if (page === "files") { flMsg(""); loadFiles(true); }
+  if (page === "nixos" && was !== "nixos") loadNixos();
+  if (page === "overview") renderOverview();
+});
 $("files").addEventListener("click", async e => {
   const a = e.target.closest("[data-go]"); if (a) { e.preventDefault(); go(a.dataset.go); return; }
   const z = e.target.closest("button[data-get]"); if (z) { downloadFolder(z.dataset.get, false, flMsg); return; }
@@ -903,9 +971,9 @@ const fdDest = j => j.parent.name === j.name ? j.name : j.parent.name + "/" + j.
 
 async function downloadFolder(p, extractedOnly, say = flMsg) {
   if (!window.showDirectoryPicker) {
+    // Transfers shows the one-time browser setting, or the .zip.
     fdHelpFor = { p, extractedOnly: !!extractedOnly }; fdRender();
-    $("fd-jobs").scrollIntoView({ behavior: "smooth", block: "center" });
-    say("This browser can't save into a folder yet; see Transfers for the one-time setting, or take a .zip.", true);
+    location.hash = "#/transfers";
     return;
   }
   const name = p ? p.split("/").pop() : "share";
@@ -1253,7 +1321,13 @@ function putSlice(url, blob, progress) {
 // it. Writing the stick erases a disk, so the NixOS unit does it, as root: it
 // needs the NixOS section unlocked.
 const ND = "/svc/nodes";
-let ndBusy = false, ndLogOpen = false, ndWrite = null, ndLastImage = null;
+// What a stick holds, in a line: "NIXOS-GRAPH (vfat, 253 MB used)".
+const ndHolds = k => (k.holds || []).map(h => `${h.label || "unnamed"} (${[h.fstype, h.used ? bytes(h.used) + " used" : bytes(h.size)]
+  .filter(Boolean).join(", ")})`).join(", ");
+const ndBootHelp = `<div class="meta" style="margin-top:6px">If picking the stick sends you straight back to the boot menu, the firmware
+  refused to start it: turn <b>Secure Boot</b> off in the firmware setup (often F2 or Del at power-on). NixOS's boot loader isn't signed
+  for it, and the follower needs it off too. Legacy/CSM boot can stay off: the stick and the follower start through UEFI.</div>`;
+let ndBusy = false, ndStatus = null, ndLogOpen = false, ndWrite = null, ndLastImage = null;
 const ndOpen = new Set();
 const ndMsg = (t, err) => { $("nd-msg").textContent = t || ""; $("nd-msg").className = "msg" + (err ? " err" : ""); };
 const ndClass = { online: "s-ok", offline: "s-bad", failed: "s-bad", "build-failed": "s-bad", cancelled: "s-muted" };
@@ -1266,8 +1340,9 @@ const ndInstalling = ["building", "ready", "countdown", "partitioning", "copying
 
 async function loadNodes() {
   let d;
-  try { d = await api("GET", ND + "/api/status"); }
+  try { d = await api("GET", ND + "/api/status"); ndStatus = d; }
   catch (e) {
+    ndStatus = null;
     $("nd-facts").textContent = "The followers service isn't available: " + e.message;
     for (const id of ["nd-image", "nd-sticks", "nd-nodes"]) $(id).innerHTML = "";
     ndBusy = false; return;
@@ -1290,6 +1365,7 @@ async function loadNodes() {
     h = `<div class="card"><div class="card-head"><span class="name">${img ? esc(img.name) : "No image yet"}</span>
       ${img ? `<span class="badge ${im.stale ? "s-bad" : "s-ok"}">${im.stale ? "out of date" : "ready"}</span>` : ""}
       <button class="small${img ? "" : " primary"}" id="nd-build" ${lowSpace ? "disabled" : ""}>${img ? "Rebuild" : "Build the image"}</button>
+      ${img && !im.stale ? `<a class="btn" href="${ND}/api/image/iso" download title="To write the stick on another computer">Download .iso</a>` : ""}
       <button class="small" id="nd-logbtn">${ndLogOpen ? "Hide the log" : "Show the log"}</button></div>
       <div class="facts">${img ? `${bytes(img.size)} · built ${ago(img.built * 1000)} ago · looks for the homelab at ${esc(img.master)}`
         : "About 1.5 GB in /nix/store, plus the packages followers are made of (most of them shared with this server)."}</div>
@@ -1322,18 +1398,26 @@ async function loadNodes() {
       <span class="badge ${done ? "s-ok" : running ? "s-warn" : "s-bad"}">${running ? "writing" : esc(ndWrite.state)}</span>
       ${running ? "" : `<button class="small" id="nd-writedone">Dismiss</button>`}</div>
       <div class="facts">${esc(ndWrite.line)}</div>
-      ${done ? `<div class="msg">The stick is ready. Take it out, plug it into the new machine and boot from it (the boot menu key is
-        often F12, F11, F9 or Esc). Connect the machine to this network by cable. It finds the homelab, shows which disk it
-        will erase and counts down ${d.countdown || 60} s, then installs itself. Follow it under Machines.</div>` : ""}</div>`;
+      ${done ? `<div class="msg">The stick is ready and checked. Take it out, plug it into the new machine and boot from it (the boot menu key is
+        often F12, F11, F9 or Esc; pick the entry that starts with UEFI). Connect the machine to this network by cable. It finds the
+        homelab, shows which disk it will erase and counts down ${d.countdown || 60} s, then installs itself. Follow it under Machines.</div>` : ""}</div>`;
   }
   if (im.image && !im.stale && im.state !== "building") {
     if (!d.sticks.length) s += `<div class="empty" style="margin-top:10px">${d.sticksError ? esc(d.sticksError)
       : "Plug a USB stick (2 GB or more) into this server to write the installer to it. Everything on it is erased."}</div>`;
-    else s += `<table class="list"><tr><th>USB stick in this server</th><th class="num">Size</th><th></th></tr>${d.sticks.map(k => `<tr>
-      <td class="name">${esc(k.model)} <span class="meta">${esc(k.path)}</span>${k.mounted.length ? `<div class="facts">mounted at ${esc(k.mounted.join(", "))}: eject it first</div>` : ""}</td>
+    else s += `<table class="list"><tr><th>USB stick in this server</th><th class="num">Size</th><th></th></tr>${d.sticks.map(k => {
+      const holds = ndHolds(k), why = k.system ? "this server runs from it" : k.blocked;
+      return `<tr>
+      <td class="name">${esc(k.model)} <span class="meta">${esc(k.path)}</span>
+        <div class="facts">${holds ? "Holds " + esc(holds) : "Nothing readable on it"}${k.mounted.length && !why
+          ? " · the server's desktop mounted it; writing unmounts it first" : ""}</div>
+        ${why ? `<div class="facts" style="color:var(--bad)">Can't write it: ${esc(why)}.</div>` : ""}</td>
       <td class="num">${bytes(k.size)}</td>
       <td class="act"><button class="small danger" data-ndwrite="${esc(k.path)}" data-ndname="${esc(k.model + ", " + bytes(k.size))}"
-        ${k.system || k.mounted.length || (ndWrite && ndWrite.state === "running") ? "disabled" : ""}>Erase and write</button></td></tr>`).join("")}</table>`;
+        data-ndholds="${esc(holds)}" ${why || (ndWrite && ndWrite.state === "running") ? "disabled" : ""}>Erase and write</button></td></tr>`;
+    }).join("")}</table>`;
+    s += `<div class="meta" style="margin-top:8px">Or write it on another computer: <b>Download .iso</b> above, then write it with
+      balenaEtcher, or Rufus in DD image mode (pick DD when Rufus asks; its ISO mode makes a stick NixOS can't start from).</div>${ndBootHelp}`;
   }
   $("nd-sticks").innerHTML = s;
 
@@ -1373,11 +1457,12 @@ $("nodes").addEventListener("click", async e => {
   if (b.id === "nd-writedone") { ndWrite = null; return loadNodes(); }
   if (b.dataset.ndwrite) {
     if (!nxFacts || !nxFacts.unlocked) {
-      ndMsg("Writing a stick erases a disk, so it needs root: unlock the NixOS section below, then press it again.", true);
-      $("nixos").scrollIntoView({ behavior: "smooth" });
+      $("nd-msg").className = "msg err";
+      $("nd-msg").innerHTML = `Writing a stick erases a disk, so it needs root: <a href="#/nixos">unlock NixOS</a>, then come back and press it again.`;
       return;
     }
-    if (!ndLastImage || !confirm(`Erase ${b.dataset.ndname} (${b.dataset.ndwrite}) and write the follower installer to it?\n\nEverything on that stick is lost.`)) return;
+    if (!ndLastImage || !confirm(`Erase ${b.dataset.ndname} (${b.dataset.ndwrite}) and write the follower installer to it?\n\n` +
+        (b.dataset.ndholds ? `It holds ${b.dataset.ndholds}. ` : "") + "Everything on that stick is lost.")) return;
     return act(async () => {
       const j = await nxApi("POST", "/api/usb/write", { device: b.dataset.ndwrite, image: ndLastImage.iso });
       ndWrite = { id: j.id, title: j.title, state: "running", line: "" };
@@ -1400,7 +1485,7 @@ $("nd-nodes").addEventListener("toggle", e => {
 // this tab only. The password itself goes to the unit once and isn't kept here.
 const NX = "/svc/nixos";
 let nxToken = (() => { try { return sessionStorage.getItem("nx-token") || ""; } catch { return ""; } })();
-let nxFacts = null, nxFile = null, nxSaved = "", nxFilesLoaded = false, nxLogJob = null, nxLogFrom = 0, nxBusy = false;
+let nxFacts = null, nxDown = false, nxFile = null, nxSaved = "", nxFilesLoaded = false, nxLogJob = null, nxLogFrom = 0, nxBusy = false;
 const nxMsg = (t, err) => { $("nx-msg").textContent = t || ""; $("nx-msg").className = "msg" + (err ? " err" : ""); };
 function nxSetToken(t) {
   nxToken = t || "";
@@ -1420,8 +1505,8 @@ async function nxApi(method, path, body) {
 async function loadNixos() {
   let f;
   try { f = await nxApi("GET", "/api/status"); }
-  catch (e) { $("nx-facts").textContent = "The NixOS unit isn't available: " + e.message; $("nx-lock").hidden = $("nx-main").hidden = true; nxBusy = false; return; }
-  nxFacts = f;
+  catch (e) { $("nx-facts").textContent = "The NixOS unit isn't available: " + e.message; $("nx-lock").hidden = $("nx-main").hidden = true; nxBusy = false; nxDown = true; return; }
+  nxFacts = f; nxDown = false;
   if (!f.nixos) { $("nx-facts").textContent = "This server isn't running NixOS, so there's nothing to manage here."; $("nx-lock").hidden = $("nx-main").hidden = true; return; }
   const gen = f.generation === f.booted ? `generation ${f.generation}` : `generation ${f.generation} (booted ${f.booted})`;
   $("nx-facts").textContent = `NixOS ${f.version} on ${f.hostname} · running ${gen} of ${f.generations}` +
@@ -1431,11 +1516,11 @@ async function loadNixos() {
   $("nx-confirm-s").textContent = f.confirm_s % 60 ? f.confirm_s + " seconds" : (f.confirm_s / 60) + " minutes";
   const p = f.pending;
   $("nx-pending").hidden = !p;
-  if (p) $("nx-pending").innerHTML = `<b>${esc(p.title)}</b> is active. It rolls back in <b>${p.seconds_left}s</b> unless you keep it.
+  if (p) $("nx-pending").innerHTML = `NixOS: <b>${esc(p.title)}</b> is active. It rolls back in <b>${p.seconds_left}s</b> unless you keep it.
     <button class="small primary" data-keep="${esc(p.id)}">Keep it</button>`;
   $("nx-lock").hidden = f.unlocked; $("nx-main").hidden = !f.unlocked;
   nxBusy = !!p;
-  if (!f.unlocked) return;
+  if (!f.unlocked || page !== "nixos") return;
   if (!nxFilesLoaded) { nxFilesLoaded = true; loadNxFiles(); }
   await Promise.all([loadNxGens(), loadNxJobs()]);
 }
@@ -1615,12 +1700,96 @@ $("nx-restore").onclick = async () => {
 };
 window.addEventListener("beforeunload", e => { if (nxDirty()) { e.preventDefault(); e.returnValue = ""; } });
 
+// ── pages ────────────────────────────────────────────────────────────────────
+const PAGES = { overview: "overview", files: "files", transfers: "transfers", downloads: "fitfast", storage: "storage",
+  followers: "nodes", services: "services-page", nixos: "nixos" };
+let page = "";
+// Shows the page the address names; true when the address was a page (old
+// #/<folder> links are sent on to #/files/<folder>).
+function showPage() {
+  const h = hashRest(), first = h.split("/")[0];
+  if (first && !PAGES[first]) { location.replace("#/files/" + h); return false; }
+  const p = first || "overview", changed = p !== page;
+  page = p;
+  for (const [name, id] of Object.entries(PAGES)) $(id).classList.toggle("on", name === p);
+  document.querySelectorAll("#nav a").forEach(a => a.classList.toggle("on", a.dataset.page === p));
+  document.title = (p === "overview" ? "" : $(PAGES[p]).querySelector("h2").textContent + " · ") + "Homelab";
+  if (changed) window.scrollTo(0, 0);
+  // On a phone the nav is one scrolling row: bring the current page's tab into it.
+  const nav = $("nav"), on = nav.querySelector("a.on");
+  if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2;
+  return true;
+}
+
+const fdActive = () => fdJobs.filter(j => j.ctl || j.state === "queued").length;
+function setCount(k, text, cls) { const c = $("nc-" + k); c.textContent = text || ""; c.className = "count" + (cls ? " " + cls : ""); }
+function tile(k, title, value, sub, badge) {
+  return `<a class="tile" href="#/${k}"><div class="t">${esc(title)}${badge || ""}</div>
+    <div class="v">${esc(value)}</div><div class="s">${sub}</div></a>`;
+}
+// Overview tiles and sidebar counts, from what the pages last loaded.
+function renderOverview() {
+  const t = [];
+  const s = storage;
+  const low = s && s.total && s.free / s.total < 0.1;
+  t.push(tile("storage", "Storage", s ? bytes(s.free) + " free" : "…",
+    s ? `of ${bytes(s.total)} · the share uses ${bytes(s.share)}` +
+      `<div class="minibar"><div style="width:${s.total ? (100 * (s.total - s.free) / s.total).toFixed(1) : 0}%"></div></div>` : "",
+    low ? `<span class="badge s-bad">low</span>` : ""));
+  setCount("storage", low ? "low" : "", "bad");
+
+  const moving = trList.length + fdActive();
+  t.push(tile("transfers", "Transfers", moving ? `${moving} moving` : "Idle",
+    trList.length ? esc(trList.slice(0, 2).map(x => (x.kind === "upload" ? "↑ " : "↓ ") + x.path).join(" · "))
+      : fdActive() ? "a folder download into this computer" : "Nothing is moving right now."));
+  setCount("transfers", moving ? String(moving) : "");
+
+  const g = ffGames, busy = g.filter(x => ["downloading", "scraping", "extracting"].includes(x.state)).length;
+  const queued = g.filter(x => x.state === "queued").length, failed = g.filter(x => x.state === "failed").length;
+  t.push(tile("downloads", "Downloads", ffDown ? "Unavailable" : busy ? `${busy} downloading` : g.length ? "Idle" : "Nothing queued",
+    ffDown ? "FitFast isn't answering." : [ffSpeed ? bytes(ffSpeed) + "/s" : "", queued ? `${queued} queued` : "", g.filter(x => x.state === "done").length + " done",
+      failed ? `${failed} failed` : ""].filter(Boolean).join(" · "),
+    failed ? `<span class="badge s-bad">${failed} failed</span>` : ""));
+  setCount("downloads", failed ? String(failed) : busy ? String(busy) : "", failed ? "bad" : "");
+
+  const n = ndStatus ? ndStatus.nodes : [], on = n.filter(x => x.state === "online").length;
+  const off = n.filter(x => x.state === "offline").length;
+  const inst = n.filter(x => ["building", "ready", "countdown", "partitioning", "copying", "installing", "rebooting"].includes(x.state)).length;
+  const im = ndStatus && ndStatus.image;
+  t.push(tile("followers", "Followers", !ndStatus ? "Unavailable" : n.length ? `${on} of ${n.length} online` : "None yet",
+    !ndStatus ? "" : [inst ? `${inst} installing` : "", off ? `${off} offline` : "",
+      im && im.state === "building" ? "building the stick image" : im && im.image ? (im.stale ? "stick image out of date" : "stick image ready") : "no stick image yet"]
+      .filter(Boolean).join(" · "),
+    off ? `<span class="badge s-bad">${off} offline</span>` : ""));
+  setCount("followers", off ? String(off) : inst ? String(inst) : n.length ? String(on) : "", off ? "bad" : inst ? "warn" : "");
+
+  const sv = version ? version.services : [], odd = sv.filter(x => !["running", "stopped", "disabled"].includes(x.state));
+  const bad = odd.filter(x => !["starting", "stopping"].includes(x.state)).length;
+  t.push(tile("services", "Services", version ? `${sv.filter(x => x.state === "running").length} of ${sv.length} running` : "…",
+    odd.length ? esc(odd.map(x => `${x.name}: ${x.state}`).join(" · ")) : "All running as declared.",
+    odd.length ? `<span class="badge ${bad ? "s-bad" : "s-warn"}">${odd.length}</span>` : ""));
+  setCount("services", odd.length ? String(odd.length) : "", bad ? "bad" : "warn");
+
+  const f = nxFacts;
+  // "26.11.20261202.ddb397f": the release up top, the build below it.
+  const rel = f && f.nixos ? String(f.version).split(".").slice(0, 2).join(".") : "";
+  t.push(tile("nixos", "NixOS", nxDown ? "Unavailable" : f && f.nixos ? `NixOS ${rel}` : f ? "Not NixOS" : "…",
+    f && f.nixos ? esc([`generation ${f.generation}`, String(f.version).slice(rel.length + 1), `/nix ${bytes(f.nix_free)} free`,
+      f.unlocked ? "unlocked" : "locked"].filter(Boolean).join(" · ")) : "",
+    f && f.pending ? `<span class="badge s-warn">keep it?</span>` : ""));
+  setCount("nixos", f && f.pending ? "!" : "", "warn");
+
+  $("ov-tiles").innerHTML = t.join("");
+}
+
 async function loop() {
   // Storage first: the FitFast cards and the Files toolbar offer actions from it.
   await Promise.all([loadServices(), loadTransfers(), loadNixos().then(loadNodes),
-    loadStorage().then(() => Promise.all([loadFiles(), loadFitFast()]))]);
+    loadStorage().then(() => Promise.all([page === "files" ? loadFiles() : null, loadFitFast()]))]);
+  renderOverview();
   setTimeout(loop, ffBusy || openLogs.size || trActive || uploading || nxBusy || ndBusy ? 1000 : 5000);
 }
+showPage();
 loop();
 </script>
 </body>

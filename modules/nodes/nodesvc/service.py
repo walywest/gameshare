@@ -142,6 +142,17 @@ class App:
                 info["stale"] = "; ".join(stale)
             return info
 
+    def image_file(self) -> str:
+        """The built .iso, to download and write on another computer. Only the one
+        the image's GC root holds, so nothing else in the store is served."""
+        with self.lock:
+            iso = self.image.get("iso") or ""
+        built = os.path.realpath(self.builder.roots / "image")
+        real = os.path.realpath(iso) if iso else ""
+        if not real.endswith(".iso") or not real.startswith(built + os.sep) or not os.path.isfile(real):
+            raise KeyError("image: build it first")
+        return real
+
     # ── machines ─────────────────────────────────────────────────────────────
     def _next_name(self) -> str:
         used = {n["name"] for n in self.nodes.values()}

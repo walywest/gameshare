@@ -15,7 +15,9 @@ server/            Go server (port 8080): file API, CD updates, service supervis
   storage.go       GET /api/storage (disk, folder sizes, .rar folders) and /api/transfers (live, read from file offsets)
   folders.go       GET /zip (folder as a stored zip, streamed; skip=archives for extracted files only),
                    POST /api/archives/delete (RAR volumes only), POST /api/extracted/delete (all but the download)
-  web.go, web/     the homelab page (single embedded index.html, vanilla JS, no CDN). Folder downloads
+  web.go, web/     the homelab page (single embedded index.html, vanilla JS, no CDN). One page per area
+                   (sidebar, #/<page>, Files keeps #/files/<folder>; PAGES and showPage() in index.html);
+                   renderOverview() draws the Overview cards and sidebar counts. Folder downloads
                    ("folder downloads" in index.html) write into a picked folder with the File System Access API
   preflight.go     disk/NIC checks printed at startup
 client/            gs: Bubble Tea TUI for transfers (runs in WSL). Its only homelab link is `U` (update)
@@ -164,9 +166,13 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
   - A plain `/svc/cache` would have served any store path to the whole LAN, `/etc` files included.
   - Forget drops a machine's roots, and with them its paths from the cache.
 - **Writing the stick** goes through the NixOS unit (`POST /svc/nixos/api/usb/write`, root session).
-  - **Device:** `/dev/sdX` only, `lsblk` must say a whole disk with `TRAN=usb`, and nothing may be mounted from it.
+  - **Device:** `/dev/sdX` only, and `lsblk` must say a whole disk with `TRAN=usb` holding plain partitions (no crypt, LVM or RAID).
+  - **Mounts:** the box's desktop (udisks) automounts every stick under `/run/media/<user>/`, so those are allowed: the root job runs `umount -A` on them. A mount anywhere else, or swap, is refused. Until 2026-12-03 any mount refused the write, which with the automount meant no stick could ever be written from the page.
   - **Image:** an `.iso` inside `/nix/store`.
   - **Checked twice:** the root job checks all of it again before `dd`, since device names change when sticks come and go.
+  - **Read back:** after `dd` it flushes the device's buffers and `cmp`s the stick against the image.
+  - **Or elsewhere:** `GET /svc/nodes/api/image/iso` downloads the image (only the `.iso` under the `roots/image` GC root) for balenaEtcher or Rufus in DD mode.
+  - **Booting it:** UEFI only is fine. Secure Boot must be off (nothing is signed); a firmware that refuses the loader often just returns to its boot menu.
 - **Changing the stick or the master** (`installer.nix`, `install.sh`, `common.nix`, the box's address, the cache key) needs **Rebuild** on the page. The image card says when it's out of date. Followers already installed keep their system; they don't update from the master yet.
 - **Never boot a real machine off the stick as a test,** and never write a real stick, unless the owner is there for it. Rehearse in QEMU (Testing).
 
@@ -269,7 +275,7 @@ That's how the first homelab rollout was verified (2026-11-10).
   - **Failures:** an install whose copy failed reported the step. On the next boot the stick held until Retry.
   - **Not yet:**
     - real hardware;
-    - writing a real stick: `usb_write` is tested only with a fake `dd`, so the first real stick should be written with the owner there;
+    - writing a real stick: `usb_write` is tested only with fake `dd`, `findmnt` and `umount` (its checks were dry-run read-only on the box's stick), so the first real stick should be written with the owner there;
     - machines that only have Wi-Fi: the stick needs a cable;
     - building the image on the box itself, the first time with `flake:nixpkgs`;
     - phase 2 (mounting and pooling).

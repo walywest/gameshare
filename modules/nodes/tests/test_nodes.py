@@ -71,9 +71,17 @@ LSBLK = {"blockdevices": [
      "children": [{"name": "nvme0n1p2", "mountpoints": ["/", "/nix/store"]}]},
     {"name": "sdb", "path": "/dev/sdb", "size": 30765219840, "type": "disk", "tran": "usb", "rm": True,
      "vendor": "SanDisk ", "model": "Ultra Fit", "mountpoints": [None],
-     "children": [{"name": "sdb1", "mountpoints": ["/run/media/x/STICK"]}]},
+     "children": [{"name": "sdb1", "type": "part", "size": 30765219840, "mountpoints": ["/run/media/x/STICK"],
+                   "label": "NIXOS-GRAPH", "fstype": "vfat", "fsused": 265289728}]},
     {"name": "sdc", "path": "/dev/sdc", "size": 1000204886016, "type": "disk", "tran": "usb",
-     "model": "Backup", "children": [{"name": "sdc1", "mountpoints": ["[SWAP]"]}]},
+     "model": "Backup", "children": [{"name": "sdc1", "type": "part", "mountpoints": ["[SWAP]"], "fstype": "swap"}]},
+    {"name": "sdd", "path": "/dev/sdd", "size": 64 << 30, "type": "disk", "tran": "usb", "model": "Data",
+     "children": [{"name": "sdd1", "type": "part", "size": 64 << 30, "mountpoints": ["/srv/data"], "fstype": "ext4"}]},
+    {"name": "sde", "path": "/dev/sde", "size": 16 << 30, "type": "disk", "tran": "usb", "model": "Blank",
+     "mountpoints": [None]},
+    {"name": "sdf", "path": "/dev/sdf", "size": 16 << 30, "type": "disk", "tran": "usb", "model": "Locked",
+     "children": [{"name": "sdf1", "type": "part", "fstype": "crypto_LUKS",
+                   "children": [{"name": "luks", "type": "crypt", "mountpoints": [None]}]}]},
 ]}
 
 
@@ -279,6 +287,19 @@ class TestImage(Base):
         moved = self.make_app(master="192.168.1.50:8080")
         self.assertIn("192.168.1.50", moved.image_info()["stale"])
 
+    def test_image_file(self):
+        with self.assertRaises(KeyError):
+            self.app.image_file()
+        self.app.build_image()
+        self.drain()
+        self.assertTrue(self.app.image_file().endswith("/iso/nixos-minimal-test.iso"))
+        # only the .iso the image's GC root holds, whatever image.json says
+        other = self.tmp / "other.iso"
+        other.write_bytes(b"x")
+        self.app.image["iso"] = str(other)
+        with self.assertRaises(KeyError):
+            self.app.image_file()
+
     def test_nixpkgs_override(self):
         app = self.make_app(nixpkgs="flake:nixpkgs")
         app.build_image()
@@ -321,12 +342,29 @@ class TestCacheFilter(Base):
 
 class TestSticks(unittest.TestCase):
     def test_usb_disks_only(self):
-        got = U.sticks(json.dumps(LSBLK))
-        self.assertEqual([s["path"] for s in got], ["/dev/sdb", "/dev/sdc"])
-        self.assertEqual(got[0]["model"], "SanDisk Ultra Fit")
-        self.assertEqual(got[0]["mounted"], ["/run/media/x/STICK"])
-        self.assertFalse(got[0]["system"])
-        self.assertTrue(got[1]["system"])  # holds swap
+        got = {s["path"]: s for s in U.sticks(json.dumps(LSBLK))}
+        self.assertEqual(list(got), ["/dev/sdb", "/dev/sdc", "/dev/sdd", "/dev/sde", "/dev/sdf"])
+        stick = got["/dev/sdb"]
+        self.assertEqual(stick["model"], "SanDisk Ultra Fit")
+        self.assertEqual(stick["mounted"], ["/run/media/x/STICK"])
+        self.assertFalse(stick["system"])
+        self.assertTrue(got["/dev/sdc"]["system"])  # holds swap
+
+    def test_what_a_stick_holds(self):
+        got = {s["path"]: s for s in U.sticks(json.dumps(LSBLK))}
+        self.assertEqual(got["/dev/sdb"]["holds"], [{"label": "NIXOS-GRAPH", "fstype": "vfat",
+                                                     "size": 30765219840, "used": 265289728}])
+        self.assertEqual(got["/dev/sde"]["holds"], [])
+
+    def test_which_can_be_written(self):
+        """The desktop's automount doesn't stop a write (the NixOS unit unmounts it);
+        a mount anywhere else, or encryption, does."""
+        got = {s["path"]: s for s in U.sticks(json.dumps(LSBLK))}
+        self.assertEqual(got["/dev/sdb"]["blocked"], "")
+        self.assertEqual(got["/dev/sde"]["blocked"], "")
+        self.assertIn("/srv/data", got["/dev/sdd"]["blocked"])
+        self.assertIn("[SWAP]", got["/dev/sdc"]["blocked"])
+        self.assertIn("crypt", got["/dev/sdf"]["blocked"])
 
 
 class TestHTTP(Base):
@@ -350,6 +388,21 @@ class TestHTTP(Base):
         except urllib.error.HTTPError as e:
             raw = e.read()
             return e.code, json.loads(raw) if raw else None
+
+    def test_download_the_iso(self):
+        code, r = self.call("GET", "/api/image/iso")
+        self.assertEqual(code, 404)
+        self.app.build_image()
+        self.drain()
+        with urllib.request.urlopen(self.base + "/api/image/iso", timeout=10) as resp:
+            body = resp.read()
+            self.assertEqual(resp.headers["Content-Type"], "application/octet-stream")
+            self.assertIn('filename="homelab-follower-nixos-minimal-test.iso"', resp.headers["Content-Disposition"])
+        self.assertEqual(body, Path(self.app.image_file()).read_bytes())
+        head = urllib.request.Request(self.base + "/api/image/iso", method="HEAD")
+        with urllib.request.urlopen(head, timeout=10) as resp:
+            self.assertEqual(int(resp.headers["Content-Length"]), len(body))
+            self.assertEqual(resp.read(), b"")
 
     def test_flow(self):
         code, r = self.call("POST", "/api/hello", stick_hello())

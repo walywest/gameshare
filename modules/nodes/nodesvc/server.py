@@ -3,6 +3,7 @@ server proxies it at /svc/nodes/.
 
   GET  /api/status                  image, sticks in this box, machines, cache
   GET  /api/image/log               the image build's log
+  GET  /api/image/iso               the stick's .iso, to write on another computer
   POST /api/image/build             build (or rebuild) the stick's image
   POST /api/hello                   from a stick (stage "stick") or a follower
   POST /api/progress                from a stick, during its install
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 from http import HTTPStatus
@@ -77,12 +79,16 @@ def make_handler(app: App):
                 return self._run(app.status)
             if u.path == "/api/image/log":
                 return self._run(lambda: {"lines": list(app.image_log), **app.image_info()})
+            if u.path == "/api/image/iso":
+                return self._iso()
             self._json(404, {"error": "not found"})
 
         def do_HEAD(self):  # noqa: N802
             u = urlsplit(self.path)
             if u.path.startswith("/cache/"):
                 return self._cache(u.path[len("/cache"):], u.query, head=True)
+            if u.path == "/api/image/iso":
+                return self._iso(head=True)
             self.send_response(404)
             self.end_headers()
 
@@ -106,6 +112,24 @@ def make_handler(app: App):
             if m and not m.group(2):
                 return self._run(lambda: (app.forget(m.group(1)), {"ok": True})[1])
             self._json(404, {"error": "not found"})
+
+        def _iso(self, head: bool = False) -> None:
+            try:
+                path = app.image_file()
+            except KeyError:
+                return self._json(404, {"error": "no image yet: build it first"})
+            name = "homelab-follower-" + os.path.basename(path)
+            with open(path, "rb") as f:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                self.end_headers()
+                if not head:
+                    try:
+                        shutil.copyfileobj(f, self.wfile, 1 << 20)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
 
         def _cache(self, path: str, query: str, head: bool = False) -> None:
             if not app.cache.allowed_request(path, query):

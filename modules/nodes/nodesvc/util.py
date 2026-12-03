@@ -115,23 +115,53 @@ def _mounts(dev: dict) -> list[str]:
     return found
 
 
+# A desktop mounts sticks here by itself; the NixOS unit unmounts those before writing.
+AUTOMOUNT = ("/run/media/", "/media/")
+
+
+def _types(dev: dict) -> list:
+    """The types of everything under a disk: partitions, and what's opened on them."""
+    found = []
+    for child in dev.get("children") or []:
+        found += [child.get("type")] + _types(child)
+    return found
+
+
+def _holds(dev: dict) -> list[dict]:
+    """The filesystems on a stick, so the page can say what writing erases."""
+    found = []
+    for x in [dev] + (dev.get("children") or []):
+        if x.get("fstype") or x.get("label"):
+            found.append({"label": x.get("label") or "", "fstype": x.get("fstype") or "",
+                          "size": int(x.get("size") or 0), "used": int(x.get("fsused") or 0)})
+    return found
+
+
 def sticks(lsblk_json: str | None = None) -> list[dict]:
-    """Whole disks on USB, with what's mounted from them. One holding a system
-    mount (/, /boot, /nix, swap) is marked, and the NixOS unit refuses it too."""
+    """Whole disks on USB, with what's on them and mounted from them. One holding
+    a system mount (/, /boot, /nix, swap) is marked; one mounted anywhere but a
+    desktop's automount, or holding encryption, LVM or RAID, says why it can't be
+    written. The NixOS unit refuses those too."""
     if lsblk_json is None:
         lsblk_json = subprocess.run([tool("lsblk"), "-J", "-b", "-o",
-                                     "NAME,PATH,SIZE,TYPE,TRAN,RM,MODEL,VENDOR,MOUNTPOINTS"],
+                                     "NAME,PATH,SIZE,TYPE,TRAN,RM,MODEL,VENDOR,MOUNTPOINTS,LABEL,FSTYPE,FSUSED"],
                                     capture_output=True, text=True, timeout=20, check=True).stdout
     out = []
     for d in json.loads(lsblk_json).get("blockdevices", []):
         if d.get("type") != "disk" or d.get("tran") != "usb":
             continue
         mounts = _mounts(d)
+        other = [m for m in mounts if not m.startswith(AUTOMOUNT)]
+        inner = sorted({t for t in _types(d) if t not in (None, "part")})
+        blocked = (f"{', '.join(other)} is mounted from it, which isn't a desktop's mount of a stick" if other
+                   else f"it holds {', '.join(inner)} volumes" if inner else "")
         out.append({
             "path": d.get("path") or f"/dev/{d.get('name')}",
             "size": int(d.get("size") or 0),
             "model": " ".join(x.strip() for x in (d.get("vendor"), d.get("model")) if x and x.strip()) or "USB disk",
             "mounted": mounts,
+            "holds": _holds(d),
             "system": any(m in SYSTEM_MOUNTS for m in mounts),
+            "blocked": blocked,
         })
     return out

@@ -665,51 +665,78 @@ def console(root: Root, command: str) -> dict:
 
 STORE = _path("NIXOS_ADMIN_STORE", "/nix/store")
 USB_DEV = re.compile(r"^/dev/sd[a-z]{1,3}$")
+# Where a desktop (udisks) mounts a stick on its own. Those mounts the write
+# takes down itself; anything mounted elsewhere is refused.
+AUTOMOUNT = ("/run/media/", "/media/")
 
 
 def _disk(device: str) -> dict:
     """What lsblk says about a disk, read as the homelab user (no root needed)."""
     try:
-        out = subprocess.run(["lsblk", "-J", "-b", "-o", "PATH,TYPE,TRAN,SIZE,VENDOR,MODEL,MOUNTPOINT", device],
+        out = subprocess.run(["lsblk", "-J", "-b", "-o", "PATH,TYPE,TRAN,SIZE,VENDOR,MODEL,MOUNTPOINTS", device],
                              capture_output=True, text=True, timeout=20, check=True).stdout
         devs = json.loads(out)["blockdevices"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
         raise ActionError(f"can't find {device}: {e}") from None
     if not devs:
         raise ActionError(f"can't find {device}")
-    d, mounts, todo = devs[0], [], list(devs)
+    d, mounts, inner, todo = devs[0], [], set(), list(devs)
     while todo:
         x = todo.pop()
-        if x.get("mountpoint"):
-            mounts.append(x["mountpoint"])
+        mounts += [m for m in x.get("mountpoints") or [] if m]
+        if x is not d:
+            inner.add(x.get("type"))
         todo += x.get("children") or []
     model = " ".join(s.strip() for s in (d.get("vendor"), d.get("model")) if s and s.strip())
     return {"type": d.get("type"), "tran": d.get("tran"), "size": int(d.get("size") or 0),
-            "model": model or "USB disk", "mounts": sorted(mounts)}
+            "model": model or "USB disk", "mounts": sorted(mounts), "inner": sorted(t for t in inner if t != "part")}
 
 
 def usb_write_command(device: str, image: str) -> str:
     """The root job. It checks again what usb_write checked, at the moment it
-    writes: device names change when sticks come and go."""
+    writes: device names change when sticks come and go. It takes down the
+    desktop's automounts of the stick, and reads the stick back afterwards."""
+    auto = "|".join(f"{p}*" for p in AUTOMOUNT)
     return "\n".join([
         f"dev={q(device)} img={q(image)}",
-        "set -e",
+        "set -e -f",
         'if [ "$(lsblk -dnro TYPE,TRAN "$dev")" != "disk usb" ]; then echo "$dev is not a whole USB disk: not writing"; exit 1; fi',
-        'if lsblk -nro MOUNTPOINT "$dev" | grep -q .; then echo "$dev has something mounted: not writing"; exit 1; fi',
+        "if lsblk -nro TYPE \"$dev\" | grep -qvx 'disk\\|part'; then"
+        ' echo "$dev holds more than plain partitions (encryption, LVM or RAID): not writing"; exit 1; fi',
+        'for p in $(lsblk -nrpo PATH "$dev"); do',
+        '  if grep -q "^$p " /proc/swaps; then echo "$p is in use as swap: not writing"; exit 1; fi',
+        '  for m in $(findmnt -rn -S "$p" -o TARGET); do',
+        f'    case "$m" in {auto}) ;; *) echo "$p is mounted at $m, which is not a desktop\'s mount of a stick: not writing"; exit 1;; esac',
+        "  done",
+        "done",
         f'case "$(readlink -f "$img")" in {q(STORE)}/*.iso) ;; *) echo "$img is not an image in the Nix store: not writing"; exit 1;; esac',
+        'for p in $(lsblk -nrpo PATH "$dev"); do',
+        '  if findmnt -rn -S "$p" >/dev/null; then',
+        '    echo "Unmounting $p (the desktop mounted it)"',
+        '    umount -A "$p" || { echo "Couldn\'t unmount $p: something has files open on it. Close them, or eject it on the server, and try again."; exit 1; }',
+        "  fi",
+        "done",
         'echo "Writing $img to $dev..."',
         'dd if="$img" of="$dev" bs=4M oflag=direct conv=fsync & pid=$!',
         "while kill -0 $pid 2>/dev/null; do sleep 5; kill -USR1 $pid 2>/dev/null || true; done",
         "wait $pid",
         "sync",
+        'echo "Reading the stick back to check it (about a minute)..."',
+        'blockdev --flushbufs "$dev"',
+        'size=$(stat -c %s "$img")',
+        'if ! dd if="$dev" bs=4M count="${size}B" status=none | cmp -s - "$img"; then',
+        '  echo "The stick doesn\'t read back the same as the image: it may be failing. Try another stick."; exit 1',
+        "fi",
+        'echo "Checked: the stick reads back the same as the image."',
         'echo "Done: the stick is ready. Take it out and boot the new machine from it."',
     ])
 
 
 def usb_write(root: Root, device: str, image: str) -> dict:
     """Write an installer image to a USB stick, erasing it. Only a whole USB disk
-    with nothing mounted, and only an .iso in the Nix store (which nothing can
-    change), so root never writes what the homelab user could still edit."""
+    with nothing mounted but a desktop's automounts (which the job unmounts), and
+    only an .iso in the Nix store (which nothing can change), so root never
+    writes what the homelab user could still edit."""
     device = (device or "").strip()
     if not USB_DEV.match(device):
         raise ActionError("pick a USB stick (/dev/sdX)")
@@ -719,8 +746,12 @@ def usb_write(root: Root, device: str, image: str) -> dict:
     d = _disk(device)
     if d["type"] != "disk" or d["tran"] != "usb":
         raise ActionError(f"{device} is not a whole USB disk")
-    if d["mounts"]:
-        raise ActionError(f"{device} has {', '.join(d['mounts'])} mounted: unmount or eject it first")
+    other = [m for m in d["mounts"] if not m.startswith(AUTOMOUNT)]
+    if other:
+        raise ActionError(f"{device} has {', '.join(other)} mounted, which is not a desktop's mount of a stick: "
+                          "not writing to it")
+    if d["inner"]:
+        raise ActionError(f"{device} holds {', '.join(d['inner'])} volumes, not plain partitions: not writing to it")
     if d["size"] and img.stat().st_size > d["size"]:
         raise ActionError(f"the image ({img.stat().st_size >> 20} MB) doesn't fit on {device} ({d['size'] >> 20} MB)")
     busy = next((j for j in JOBS.list() if j["kind"] == "usb-write" and j["state"] == "running"), None)
