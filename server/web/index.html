@@ -209,6 +209,8 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
       <button id="ff-download">Download now</button>
       <label><input type="checkbox" id="ff-extract" checked> Extract when done</label>
       <label><input type="checkbox" id="ff-delete"> Delete archives after</label>
+      <label id="ff-where-wrap" hidden title="A follower downloads onto its own disk, and carries on if it leaves home">Download on
+        <select id="ff-where"><option value="">this server</option></select></label>
     </div>
     <div class="msg" id="ff-msg"></div>
     <div id="ff-linkjob"></div>
@@ -219,6 +221,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
       <span class="meta" id="ff-speed"></span>
     </div>
     <div id="ff-games"></div>
+    <div id="ff-nodes"></div>
   </section>
 
   <section id="nodes" class="page" data-page="followers">
@@ -562,6 +565,7 @@ $("ff-check").addEventListener("click", async () => {
 $("ff-download").addEventListener("click", async () => {
   const text = $("ff-text").value.trim();
   if (!text) { ffMsg("Paste some links first.", true); return; }
+  if (ffWhere()) { sendToNode(text, () => { $("ff-text").value = ""; }); return; }
   try {
     const r = await api("POST", FF + "/api/downloads", { text, ...ffOpts() });
     $("ff-text").value = "";
@@ -650,6 +654,12 @@ function renderGrabFoot() {
   if (g.auto) return;
   $("ff-start").onclick = async () => {
     const title = $("ff-pkg").value.trim();
+    if (ffWhere()) {
+      // The follower checks the links again itself; mirrors go along, paired by file name there.
+      const text = startable.flatMap(it => [it.source, ...(it.mirrors || [])]).join("\n");
+      sendToNode(text, () => { grab = null; $("ff-linkjob").innerHTML = ""; $("ff-text").value = ""; });
+      return;
+    }
     try {
       await api("POST", FF + "/api/downloads", { job: g.id, sources: startable.map(it => it.source), title, ...ffOpts() });
       ffMsg(`Queued ${startable.length} file${startable.length === 1 ? "" : "s"}${title ? ` as "${title}"` : ""}.`);
@@ -672,6 +682,90 @@ $("ff-linkjob").addEventListener("change", e => {
   if (c.dataset.pick === "all") { if (c.checked) grab.unpicked.clear(); else items.forEach(it => grab.unpicked.add(it.source)); }
   else { const it = items[+c.dataset.pick]; if (it) c.checked ? grab.unpicked.delete(it.source) : grab.unpicked.add(it.source); }
   renderGrab();
+});
+
+// ── downloads on followers ───────────────────────────────────────────────────
+// A follower with a mission bundle (nodes/mission.nix) runs its own FitFast on its
+// own disk. The page never reaches it: what's sent waits in its inbox at the
+// followers service, which it checks every 30 s, and it reports its queue back.
+const ND_FRESH = 120;   // s without a check-in before a follower counts as away
+const ffWhere = () => $("ff-where").value;   // "" for this server, else a follower's name
+const ndMission = () => (ndStatus ? ndStatus.nodes : []).filter(n => n.installed && n.mission && n.mission.commit);
+const ndAway = n => Date.now() / 1000 - n.mission.at > ND_FRESH;
+async function sendToNode(text, done) {
+  const name = ffWhere();
+  try {
+    await api("POST", `${ND}/api/nodes/${enc(name)}/downloads`, { text, ...ffOpts() });
+    done();
+    const n = ndMission().find(x => x.name === name);
+    ffMsg(n && ndAway(n) ? `Sent to ${name}. It's away, so it picks it up when it's back home.`
+      : `Sent to ${name}: it picks it up within 30 s and downloads onto its own disk. It shows under "On ${name}" below.`);
+  } catch (e) { ffMsg(e.message, true); }
+  loadNodes();
+}
+function renderWhere() {
+  const sel = $("ff-where"), cur = sel.value, nodes = ndMission();
+  $("ff-where-wrap").hidden = !nodes.length;
+  const html = `<option value="">this server</option>` +
+    nodes.map(n => `<option value="${esc(n.name)}">${esc(n.name)}${ndAway(n) ? " (away)" : ""}</option>`).join("");
+  if (sel.dataset.html !== html) {
+    sel.innerHTML = html; sel.dataset.html = html;
+    sel.value = nodes.some(n => n.name === cur) ? cur : "";
+  }
+}
+function renderNodeDownloads() {
+  renderWhere();
+  const nodes = ndMission().filter(n => n.mission.downloads.length || (n.inbox || []).length);
+  $("ff-nodes").innerHTML = nodes.map(n => {
+    const m = n.mission, away = ndAway(n), box = n.inbox || [];
+    const pending = id => box.filter(it => it.kind === "action" && it.game === id).map(it => it.act);
+    const head = `<h3>On ${esc(n.name)}</h3><div class="meta">${away
+      ? `Away: last heard from ${ago(m.at * 1000)} ago, so this is what it reported then. It carries on by itself; what you send waits until it's back.`
+      : `Downloads onto its own disk${m.running ? "" : " (its FitFast is stopped: nothing left to do)"}${m.speed ? " · now " + bytes(m.speed) + "/s" : ""}.`}</div>`;
+    const waiting = box.filter(it => it.kind === "download").map(it => `<div class="card"><div class="card-head">
+        <span class="name">${esc(it.label || "Links")}</span><span class="badge s-muted">waiting for ${esc(n.name)}</span>
+        <button class="small" data-ndtake="${esc(n.name)}" data-id="${esc(it.id)}">Take back</button></div>
+      <div class="facts">${it.links} link${it.links === 1 ? "" : "s"} · sent ${ago(it.at * 1000)} ago · ${away ? "it picks it up when it's back" : "it picks it up within 30 s"}</div></div>`).join("");
+    const games = m.downloads.slice().reverse().map(g => {
+      const c = g.counts || {}, frac = g.total ? g.completed / g.total : (g.state === "done" ? 1 : 0);
+      const facts = [`${c.done || 0}/${g.parts} parts`];
+      if (g.total) facts.push(`${bytes(g.completed)} / ${bytes(g.total)}`);
+      if (g.speed) facts.push(bytes(g.speed) + "/s", "ETA " + eta(g.total - g.completed, g.speed));
+      if (c.error) facts.push(c.error + " retrying");
+      if (c.failed) facts.push(c.failed + " failed");
+      if (g.folder) facts.push(`→ ${n.name}: /srv/share/${g.folder}`);
+      const asked = pending(g.id), btn = (act, label) => `<button class="small" data-ndact="${act}" data-node="${esc(n.name)}" data-id="${esc(g.id)}" ${asked.length ? "disabled" : ""}>${label}</button>`;
+      return `<div class="card"><div class="card-head">
+          <span class="name">${esc(g.title || "Untitled")}</span>
+          <span class="badge ${gameClass[g.state] || "s-muted"}">${esc(g.state)}</span>
+          ${["queued", "scraping", "downloading"].includes(g.state) ? btn("pause", "Pause") : ""}
+          ${g.state === "paused" ? btn("resume", "Resume") : ""}
+          ${(c.failed || c.error || g.state === "failed") ? btn("retry", "Retry") : ""}
+          ${btn("remove", "Remove")}
+        </div>
+        <div class="bar"><div style="width:${(frac * 100).toFixed(1)}%"></div></div>
+        <div class="facts">${esc(facts.join(" · "))}</div>
+        ${asked.length ? `<div class="facts s-warn">Asked to ${esc(asked.join(", then "))}: ${esc(n.name)} does it ${away ? "when it's back" : "within 30 s"}.</div>` : ""}
+        ${g.message ? `<div class="facts">${esc(g.message)}</div>` : ""}
+        ${g.error ? `<div class="facts s-bad">${esc(g.error)}</div>` : ""}</div>`;
+    }).join("");
+    return head + waiting + games;
+  }).join("");
+}
+$("ff-nodes").addEventListener("click", async e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.ndact) {
+    const { ndact: act, node, id } = b.dataset;
+    if (act === "remove" && !confirm(`Remove this download from ${node}'s queue? Files it already downloaded stay on its disk.`)) return;
+    b.disabled = true;
+    try { await api("POST", `${ND}/api/nodes/${enc(node)}/actions`, { game: id, act }); }
+    catch (err) { ffMsg(err.message, true); }
+  } else if (b.dataset.ndtake) {
+    b.disabled = true;
+    try { await api("DELETE", `${ND}/api/nodes/${enc(b.dataset.ndtake)}/inbox/${enc(b.dataset.id)}`); ffMsg("Taken back."); }
+    catch (err) { ffMsg(err.message, true); }
+  } else return;
+  loadNodes();
 });
 
 // ── storage ──────────────────────────────────────────────────────────────────
@@ -1441,11 +1535,14 @@ async function loadNodes() {
       ${pct ? `<div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div><div class="facts">${bytes(n.done)} of ${bytes(n.total)}</div>` : ""}
       ${data ? `<div class="facts">Data disk: ${bytes(data.free)} free of ${bytes(data.size)}</div>
         <div class="minibar"><div style="width:${(100 * (data.size - data.free) / data.size).toFixed(1)}%"></div></div>` : ""}
+      ${n.mission && n.mission.commit ? `<div class="facts">Mission bundle ${esc(n.mission.commit)} · ${n.mission.downloads.length} download${n.mission.downloads.length === 1 ? "" : "s"} on its disk${
+        (n.inbox || []).length ? ` · ${n.inbox.length} waiting for it` : ""} · its FitFast ${n.mission.running ? "running" : "stopped"} · checked in ${ago(n.mission.at * 1000)} ago</div>` : ""}
       ${n.error && n.state !== "online" ? `<div class="msg err">${esc(n.error)}</div>` : ""}
       ${(n.log || []).length ? `<details data-ndlog="${esc(n.name)}" ${ndOpen.has(n.name) ? "open" : ""}><summary>Log</summary><pre>${esc(n.log.join("\n"))}</pre></details>` : ""}
     </div>`;
   }).join("") : `<div class="empty">No machines yet. Boot one from the stick: it shows up here while it installs.</div>`;
 
+  renderNodeDownloads();
   ndBusy = im.state === "building" || (ndWrite && ndWrite.state === "running") ||
     d.nodes.some(n => ndInstalling.includes(n.state));
 }

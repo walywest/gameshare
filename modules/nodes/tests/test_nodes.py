@@ -510,5 +510,101 @@ class TestHTTP(Base):
         self.assertEqual(e.exception.code, 404)
 
 
+class TestFollowerDownloads(Base):
+    """Downloads on a follower: the page fills its inbox, the follower's check-in
+    (nodes/mission.nix) reports its queue, takes the inbox and empties it."""
+    MAC = "52:54:00:00:00:21"
+    GAME = {"id": "Abc123_xyz", "title": "Some Game", "state": "downloading", "completed": 5 << 30,
+            "total": 20 << 30, "speed": 3 << 20, "folder": "FitFast/Some Game", "parts": 12,
+            "counts": {"done": 3, "error": 1}, "extra": "dropped"}
+
+    def follower(self, name="node1"):
+        self.app.hello({"stage": "follower", "mac": self.MAC, "name": name, "ip": "192.168.1.6",
+                        "system": "/nix/store/x", "data": {"size": 200 << 30, "free": 199 << 30}})
+
+    def report(self, **kw):
+        return self.app.mission_report("node1", {"commit": "abc1234", "running": True, "downloads": [], **kw})
+
+    def test_only_a_follower_with_a_bundle_takes_downloads(self):
+        with self.assertRaises(KeyError):
+            self.app.node_download("node1", {"text": "https://x/a.rar"})
+        self.follower()
+        with self.assertRaises(S.Refused):  # installed, but no mission report yet
+            self.app.node_download("node1", {"text": "https://x/a.rar"})
+        self.assertEqual(self.report(), {"inbox": []})
+        with self.assertRaises(ValueError):
+            self.app.node_download("node1", {"text": "  "})
+        with self.assertRaises(ValueError):
+            self.app.node_action("node1", {"game": "../etc", "act": "remove"})
+        with self.assertRaises(ValueError):
+            self.app.node_action("node1", {"game": "Abc123_xyz", "act": "shutdown"})
+
+    def test_inbox_round_trip(self):
+        self.follower()
+        self.report()
+        d = self.app.node_download("node1", {"text": "Some Game\nhttps://fuckingfast.co/a#x.part1.rar\n",
+                                             "extract": True, "delete_archives": True})
+        a = self.app.node_action("node1", {"game": "Abc123_xyz", "act": "pause"})
+        n = self.app.node_list()[0]
+        self.assertEqual([it["kind"] for it in n["inbox"]], ["download", "action"])
+        self.assertEqual((n["inbox"][0]["label"], n["inbox"][0]["links"]), ("Some Game", 1))
+        self.assertNotIn("text", n["inbox"][0])  # the page lists it; the follower gets the links
+        r = self.report(downloads=[self.GAME])
+        self.assertEqual([it["id"] for it in r["inbox"]], [d["id"], a["id"]])
+        self.assertEqual(r["inbox"][0]["text"], "Some Game\nhttps://fuckingfast.co/a#x.part1.rar")
+        self.assertIs(r["inbox"][0]["delete_archives"], True)
+        g = self.app.node_list()[0]["mission"]["downloads"][0]
+        self.assertEqual((g["title"], g["total"], g["counts"]["error"]), ("Some Game", 20 << 30, 1))
+        self.assertNotIn("extra", g)
+        # it took the download; the action failed on its side
+        r = self.report(taken=[d["id"], "not-an-id"], failed=[{"id": a["id"], "error": "no such download"}])
+        self.assertEqual(r, {"inbox": []})
+        log = "\n".join(self.app.node_list()[0]["log"])
+        self.assertIn("took the download: Some Game", log)
+        self.assertIn("couldn't pause Abc123_xyz: no such download", log)
+        # state survives a restart of the service
+        self.app = self.make_app()
+        self.assertEqual(self.app.node_list()[0]["mission"]["commit"], "abc1234")
+
+    def test_take_back_and_limits(self):
+        self.follower()
+        self.report()
+        d = self.app.node_download("node1", {"text": "https://x/a.rar"})
+        self.app.inbox_drop("node1", d["id"])
+        with self.assertRaises(S.Refused):
+            self.app.inbox_drop("node1", d["id"])
+        for _ in range(S.INBOX_MAX):
+            self.app.node_action("node1", {"game": "Abc123_xyz", "act": "resume"})
+        with self.assertRaises(S.Refused):
+            self.app.node_action("node1", {"game": "Abc123_xyz", "act": "resume"})
+
+    def test_http(self):
+        self.follower()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def call(method, path, body=None):
+            req = urllib.request.Request(base + path, method=method, data=json.dumps(body or {}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        self.assertEqual(call("POST", "/api/nodes/node1/downloads", {"text": "https://x/a.rar"})[0], 409)
+        self.assertEqual(call("POST", "/api/nodes/node1/mission", {"commit": "abc1234"}), (200, {"inbox": []}))
+        code, d = call("POST", "/api/nodes/node1/downloads", {"text": "https://x/a.rar"})
+        self.assertEqual(code, 200)
+        code, r = call("POST", "/api/nodes/node1/actions", {"game": "Abc123_xyz", "act": "remove"})
+        self.assertEqual(code, 200)
+        self.assertEqual(call("DELETE", f"/api/nodes/node1/inbox/{r['id']}")[0], 200)
+        code, r = call("POST", "/api/nodes/node1/mission", {"commit": "abc1234", "taken": [d["id"]]})
+        self.assertEqual((code, r), (200, {"inbox": []}))
+        self.assertEqual(call("POST", "/api/nodes/node9/mission", {})[0], 404)
+        self.assertEqual(call("DELETE", "/api/nodes/node1/inbox/zz")[0], 404)
+
+
 if __name__ == "__main__":
     unittest.main()

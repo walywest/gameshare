@@ -11,6 +11,13 @@ A machine's life, as `state`:
   -> online (a follower said hello) / offline (no hello for OFFLINE_S)
   side exits: build-failed, cancelled, failed (Retry goes back to ready).
 The stick asks with POST /api/hello and reports with POST /api/progress (install.sh).
+
+Downloads on a follower (one with a mission bundle, nodes/mission.nix): the page
+puts a download, or an action on one of the follower's downloads, in its `inbox`.
+The follower checks in every 30 s (POST /api/nodes/<name>/mission) with its own
+FitFast's queue and the inbox items it has taken; the reply is what's left in
+its inbox. So the homelab never connects to a follower, and a follower that's
+away carries on with its downloads and reports again once it's back.
 """
 from __future__ import annotations
 
@@ -20,6 +27,7 @@ import hashlib
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -36,6 +44,13 @@ NAME = re.compile(r"^node[0-9]{1,3}$")
 MAX_NODES = 64
 OFFLINE_S = 180
 LOG_LINES = 60
+
+INBOX_MAX = 50              # downloads and actions waiting for one follower
+TEXT_MAX = 100_000          # links pasted for one download
+GAMES_MAX = 200             # downloads a follower reports
+GAME_ID = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
+ITEM_ID = re.compile(r"^[0-9a-f]{8}$")
+ACTIONS = ("pause", "resume", "retry", "remove")
 
 STICK_STEPS = ("countdown", "cancelled", "partitioning", "copying", "installing", "rebooting", "failed")
 ERASING = ("partitioning", "copying", "installing")
@@ -400,6 +415,94 @@ class App:
             self._save()
         self.cache.refresh()
 
+    # ── downloads on followers ───────────────────────────────────────────────
+    def _mission_node(self, name: str) -> dict:
+        _, n = self._by_name(name)
+        if not n.get("installed") or not (n.get("mission") or {}).get("commit"):
+            raise Refused(f"{name} can't download yet: it has no mission bundle "
+                          "(it reports one once it's installed, see nodes/mission.nix)")
+        return n
+
+    def _inbox_add(self, n: dict, item: dict) -> dict:
+        box = n.setdefault("inbox", [])
+        if len(box) >= INBOX_MAX:
+            raise Refused(f"{n['name']} already has {INBOX_MAX} things waiting for it")
+        item = {"id": secrets.token_hex(4), "at": time.time(), **item}
+        box.append(item)
+        self._save()
+        return item
+
+    def node_download(self, name: str, body: dict) -> dict:
+        """Queue links (as pasted on the page) for a follower's own FitFast."""
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise ValueError("no links")
+        if len(text) > TEXT_MAX:
+            raise ValueError("too many links at once")
+        with self.lock:
+            n = self._mission_node(name)
+            first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+            links = sum(1 for w in text.split() if "://" in w)
+            item = self._inbox_add(n, {"kind": "download", "text": text, "label": first[:120], "links": links,
+                                       "extract": body.get("extract") is not False,
+                                       "delete_archives": body.get("delete_archives") is True})
+            self._log(n, f"download sent: {item['label']}")
+            self._save()
+            return {"id": item["id"]}
+
+    def node_action(self, name: str, body: dict) -> dict:
+        game, act = str(body.get("game") or ""), str(body.get("act") or "")
+        if not GAME_ID.match(game) or act not in ACTIONS:
+            raise ValueError("bad game or action")
+        with self.lock:
+            n = self._mission_node(name)
+            item = self._inbox_add(n, {"kind": "action", "game": game, "act": act})
+            return {"id": item["id"]}
+
+    def inbox_drop(self, name: str, item_id: str) -> None:
+        with self.lock:
+            _, n = self._by_name(name)
+            box = n.get("inbox") or []
+            if not any(it["id"] == item_id for it in box):
+                raise Refused(f"{name} already took it")
+            n["inbox"] = [it for it in box if it["id"] != item_id]
+            self._save()
+
+    @staticmethod
+    def _game(g: dict) -> dict:
+        c = g.get("counts") if isinstance(g.get("counts"), dict) else {}
+        return {"id": _text(g.get("id"), 40), "title": _text(g.get("title"), 200), "state": _text(g.get("state"), 20),
+                "completed": _int(g.get("completed")), "total": _int(g.get("total")), "speed": _int(g.get("speed")),
+                "folder": _text(g.get("folder"), 300), "message": _text(g.get("message"), 300),
+                "error": _text(g.get("error"), 300), "parts": _int(g.get("parts")),
+                "counts": {k: _int(c.get(k)) for k in ("done", "error", "failed")}}
+
+    def mission_report(self, name: str, body: dict) -> dict:
+        """A follower's check-in: its FitFast queue and the inbox items it took.
+        Answers with what's still waiting for it."""
+        with self.lock:
+            _, n = self._by_name(name)
+            if not n.get("installed"):
+                raise ValueError("not a follower")
+            games = body.get("downloads") if isinstance(body.get("downloads"), list) else []
+            n["mission"] = {"commit": _text(body.get("commit"), 40), "running": body.get("running") is True,
+                            "at": time.time(), "speed": _int(body.get("speed")),
+                            "downloads": [self._game(g) for g in games[:GAMES_MAX] if isinstance(g, dict)]}
+            taken = {str(t) for t in body.get("taken") or [] if ITEM_ID.match(str(t))}
+            failed = {str(f.get("id")): _text(f.get("error"), 300)
+                      for f in body.get("failed") or [] if isinstance(f, dict)}
+            box = n.get("inbox") or []
+            for it in box:
+                what = it.get("label") or it.get("game")
+                if it["id"] in failed:
+                    verb = "start" if it["kind"] == "download" else it.get("act")
+                    self._log(n, f"couldn't {verb} {what}: {failed[it['id']]}")
+                elif it["id"] in taken and it["kind"] == "download":
+                    self._log(n, f"took the download: {what}")
+            n["inbox"] = [it for it in box if it["id"] not in taken and it["id"] not in failed]
+            self._save()
+            return {"inbox": n["inbox"]}
+
     def node_list(self) -> list[dict]:
         now = time.time()
         out = []
@@ -407,7 +510,9 @@ class App:
             for n in sorted(self.nodes.values(), key=lambda n: (len(n["name"]), n["name"])):
                 v = {k: n.get(k) for k in ("name", "mac", "ip", "cpu", "ram", "disk", "data", "state",
                                            "step", "done", "total", "error", "installed", "lastSeen",
-                                           "first", "uptime", "log")}
+                                           "first", "uptime", "log", "mission")}
+                v["inbox"] = [{k: it.get(k) for k in ("id", "kind", "label", "links", "game", "act", "at")}
+                              for it in n.get("inbox") or []]
                 if n.get("installed") and now - (n.get("lastSeen") or 0) > OFFLINE_S and n.get("state") == "online":
                     v["state"] = "offline"
                 if n.get("state") == "countdown" and n.get("cancel"):

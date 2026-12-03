@@ -13,14 +13,22 @@
 # over from the master's cache only, onto the data disk. Nothing comes from the
 # internet, and the follower runs exactly what the master runs.
 #
+# Downloads from the homelab page: the page can send a download to this follower
+# ("Download on"). The watcher (mission/watch.sh) checks in with the master every
+# 30 s, hands what's waiting to the local FitFast and reports its queue, so the
+# page shows it. The homelab here then runs at home too, until nothing is left to
+# download; one that's still going when the follower leaves just carries on.
+#
 #   mission status | start | stop | install <bundle store path>
 #
 # start runs it now and keeps it running until stop; stop also pauses the
-# automatic start until the follower is next home.
+# automatic start until new work comes from the page or the follower moves
+# between home and away.
 {
   lib,
   pkgs,
   master,
+  name,
   wifi,
   mission,
   ...
@@ -38,26 +46,32 @@
     exec "$d/bin/game-share" 8080 /srv/share
   '';
 
+  watch = pkgs.writeShellApplication {
+    name = "homelab-mission-watch";
+    runtimeInputs = with pkgs; [coreutils curl gnugrep gnused jq networkmanager systemd util-linux];
+    text = ''
+      MASTER=${lib.escapeShellArg master} NAME=${lib.escapeShellArg name}
+      HOME_SSID=${lib.escapeShellArg wifi.ssid} DIR=${dir} STATE=${state}
+      ${builtins.readFile ./mission/watch.sh}
+    '';
+  };
+
   cli = pkgs.writeShellApplication {
     name = "mission";
-    runtimeInputs = with pkgs; [coreutils curl gnugrep gnused gnutar networkmanager systemd nix findutils];
+    runtimeInputs = with pkgs; [coreutils curl gnugrep gnused gnutar jq networkmanager systemd nix findutils];
     text = ''
       cmd=''${1:-status}
       state=${state}
       say() { echo "mission: $*"; logger -t homelab-mission "$*" 2>/dev/null || true; }
       atHome() { curl -fsS -m 4 http://${master}/api/version 2>/dev/null | grep -q '"commit"'; }
-      idle() { # FitFast has nothing downloading (or doesn't answer)
-        local b
-        b=$(curl -fsS -m 4 http://127.0.0.1:8080/svc/fitfast/api/downloads/busy 2>/dev/null) || return 0
-        grep -q '"paths": *\[\]' <<<"$b"
-      }
       [ "$(id -u)" = 0 ] || [ "$cmd" = status ] || { echo "mission $cmd: run it as root (sudo)" >&2; exit 1; }
       mkdir -p "$state" 2>/dev/null || true
       case $cmd in
         status)
-          echo "mission: $(systemctl is-active homelab-mission.service)$( [ -e "$state/manual" ] && echo ', started by hand')$( [ -e "$state/paused" ] && echo ', automatic start paused until home')"
+          echo "mission: $(systemctl is-active homelab-mission.service)$( [ -e "$state/manual" ] && echo ', started by hand')$( [ -e "$state/paused" ] && echo ', automatic start paused')"
           echo "bundle:  $(cat ${dir}/current/commit 2>/dev/null || echo none) ($(readlink ${dir}/current 2>/dev/null || echo -))"
           if atHome; then echo "master:  in sight (${master})"; else echo "master:  out of sight for $(cat "$state/fails" 2>/dev/null || echo 0) checks"; fi
+          [ -s "$state/downloads.json" ] && jq -r '"here:    \(.games | length) downloads, \([.games[] | select(.state | IN("queued", "scraping", "downloading", "extracting", "paused"))] | length) unfinished"' "$state/downloads.json" 2>/dev/null || true
           ;;
         start)
           [ -e ${dir}/current/env ] || { echo "no bundle installed: mission install <bundle>" >&2; exit 1; }
@@ -65,25 +79,11 @@
           systemctl start homelab-mission.service && say "started by hand: http://localhost:8080"
           ;;
         stop)
-          rm -f "$state/manual"; atHome || touch "$state/paused"
+          rm -f "$state/manual"; touch "$state/paused"
           systemctl stop homelab-mission.service && say "stopped by hand"
           ;;
         watch) # every 30 s, from homelab-mission-watch.timer
-          if atHome; then
-            echo 0 > "$state/fails"; rm -f "$state/paused"
-            if systemctl -q is-active homelab-mission.service && [ ! -e "$state/manual" ]; then
-              if idle; then systemctl stop homelab-mission.service; say "docked: the master is in sight, stopped"; fi
-            fi
-          else
-            n=$(( $(cat "$state/fails" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$state/fails"
-            ssid=$(nmcli -t -f active,ssid dev wifi 2>/dev/null | sed -n 's/^yes://p' | head -1)
-            limit=''${MISSION_AWAY_CHECKS:-2}
-            [ "$ssid" = ${lib.escapeShellArg wifi.ssid} ] && limit=''${MISSION_HOME_CHECKS:-20}
-            if [ "$n" -ge "$limit" ] && [ ! -e "$state/paused" ] && [ -e ${dir}/current/env ] &&
-               ! systemctl -q is-active homelab-mission.service; then
-              systemctl start homelab-mission.service && say "undocked: no master for $n checks, the homelab runs here (http://localhost:8080)"
-            fi
-          fi
+          exec ${lib.getExe watch}
           ;;
         install)
           b=''${2:?mission install <bundle store path>}

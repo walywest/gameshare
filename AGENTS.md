@@ -45,6 +45,7 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   desktop.nix      the master's desktop on a follower (HOMELAB_DESKTOP=<master's nix-config>): its Hyprland files and packages
   mission.nix      mission mode (HOMELAB_MISSION=1): the follower runs the homelab (page + FitFast) while the master is out of sight
   mission/pack.sh  on the master: packs the deployed server, FitFast, its venv and browser into a bundle the cache serves
+  mission/watch.sh on the follower, every 30 s: undock/dock, and the downloads the page sends it (tests/test_mission_watch.py)
   disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
   common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
 modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
@@ -185,8 +186,14 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
   - **The follower** (`wifi-follower.nix`) gets wpa_supplicant with `secretsFile = /etc/homelab-wifi.secrets` and `pskRaw = "ext:psk_homelab"`. `install.sh` copies that file from the stick onto the disk, and a tmpfiles `z` rule hands it to the `wpa_supplicant` user at boot. So the follower's system, and the cache serving it, never hold the password. Without a Wi-Fi card, wpa_supplicant just waits.
   - **Tested** with `mac80211_hwsim` in NixOS test VMs (`nodes/tests/wifi.nix`, see Testing; an AP in its own netns with hostapd and dnsmasq): the follower and the stick each associate, get a lease and ping, with a password holding `$ @ ! \`. Not yet on real hardware.
 - **Mission mode** (`mission.nix`, node1 since 2026-12-03; the owner chose FitFast and the page only, an automatic start, and downloads that stay on the follower):
-  - `homelab-mission-watch.timer` checks `http://<master>/api/version` every 30 s. Out of sight for 2 checks on another network, or 20 (10 min, longer than the master's 05:00 reboot) on the home SSID: it starts `homelab-mission.service`, the bundle's Go server on :8080 with FitFast, sharing `/srv/share`. Back in sight, it stops once FitFast's `busy` list is empty.
-  - `mission status|start|stop|install <bundle>` (root). `start` holds it up until `stop`; `stop` away from home pauses the automatic start until it's home again.
+  - `homelab-mission-watch.timer` runs `nodes/mission/watch.sh` every 30 s; it checks `http://<master>/api/version`. Out of sight for 2 checks on another network, or 20 (10 min, longer than the master's 05:00 reboot) on the home SSID: it starts `homelab-mission.service`, the bundle's Go server on :8080 with FitFast, sharing `/srv/share`. At once if its FitFast has unfinished downloads (queued, scraping, downloading, extracting, paused).
+  - **Downloads from the page** (owner's ask, 2026-12-03): "Download on" in Downloads sends links to a follower instead. The master never connects to a follower (no port is open on one, which matters on public Wi-Fi):
+    - The page puts downloads and actions (pause, resume, retry, remove) in the follower's `inbox` at the nodes service (`nodes.json`).
+    - In sight, the watcher checks in with `POST /svc/nodes/api/nodes/<name>/mission`. It sends its FitFast queue and the ids it handed over (`taken`) or that FitFast refused (`failed`), and gets back what's left.
+    - It starts its homelab for the work and posts each item to its own FitFast (`text`, so the follower checks the links itself). An item is "taken" only once FitFast answered; one that couldn't be delivered is tried again next time.
+    - The page shows the follower's queue as it last reported it ("On node1"), and as away after 2 min without a check-in.
+    - At home its homelab stops once nothing is unfinished, the inbox is empty and nothing was taken in the last 5 min (a link check needs time to queue), unless started by hand. A download that's running when it leaves just carries on.
+  - `mission status|start|stop|install <bundle>` (root). `start` holds it up until `stop`. `stop` pauses the automatic start until new work comes from the page, `mission start`, or a move between home and away (counted only past the thresholds above, so a master restart isn't one).
   - The bundle: `nodes/mission/pack.sh` on the master (as root) packs the running `game-share-cd`, `modules/fitfast` at HEAD with a FitFast-only `homelab.json` (no devenv), the venv, the active Camoufox build (with its `.0.5_FLAG`, or camoufox tries to wipe the folder), and devenv's environment trimmed to what FitFast runs. It roots the bundle and its store paths as `roots/mission*`, so the cache serves them. `mission install` copies them from the cache only and unpacks onto the data disk (`/srv/share/.mission`); `~/.cache/camoufox` links there. The venv's wheels run through nix-ld.
   - Packs only what's deployed: after a FitFast change, pack again and `mission install` on the follower.
 - **Desktop and mission builds are by hand for now.** The nodes service doesn't pass `HOMELAB_DESKTOP` or `HOMELAB_MISSION`, so Rebuild or Retry for node1 on the page would build it without them. node1's own builds ran on the master with `--option substituters ""` (nothing from the internet), then a switch job on node1 that copies from the cache only and rolls back if the network is gone afterwards.
@@ -217,6 +224,7 @@ export PATH=$(dirname "$(grep -o '/nix/store/[^ "]*/bin/go' "$S" | head -1)"):$P
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/fitfast && python -m unittest discover tests'
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/nixos && python -m unittest discover tests'
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/nodes && python -m unittest discover tests'
+# its test_mission_watch runs nodes/mission/watch.sh for real and skips without jq on PATH
 ```
 
 **Followers' Wi-Fi** (simulated radios, about 4 minutes; both must pass):

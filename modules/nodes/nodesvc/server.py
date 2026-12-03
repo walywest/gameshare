@@ -10,6 +10,10 @@ server proxies it at /svc/nodes/.
   POST /api/progress                from a stick, during its install
   POST /api/nodes/<name>/cancel     stop an install before it erases anything
   POST /api/nodes/<name>/retry      after a cancel or a failure
+  POST /api/nodes/<name>/downloads  {text, extract, delete_archives}: links for the follower's own FitFast
+  POST /api/nodes/<name>/actions    {game, act}: pause, resume, retry or remove one of its downloads
+  DELETE /api/nodes/<name>/inbox/<id>  take back what it hasn't picked up yet
+  POST /api/nodes/<name>/mission    from the follower: its downloads and what it took; answers its inbox
   DELETE /api/nodes/<name>          forget a machine
   GET  /cache/...                   the package cache, for what followers are made of
 
@@ -31,7 +35,7 @@ from .service import App, Refused
 
 log = logging.getLogger("nodes")
 MAX_BODY = 1 << 20
-NODE = re.compile(r"^/api/nodes/(node[0-9]{1,3})(/cancel|/retry)?$")
+NODE = re.compile(r"^/api/nodes/(node[0-9]{1,3})(/cancel|/retry|/downloads|/actions|/mission|/inbox/[0-9a-f]{8})?$")
 
 
 def make_handler(app: App):
@@ -108,12 +112,20 @@ def make_handler(app: App):
                 return self._run(lambda: (app.cancel(m.group(1)), {"ok": True})[1])
             if m and m.group(2) == "/retry":
                 return self._run(lambda: (app.retry(m.group(1)), {"ok": True})[1])
+            if m and m.group(2) == "/downloads":
+                return self._run(lambda: app.node_download(m.group(1), self._body()))
+            if m and m.group(2) == "/actions":
+                return self._run(lambda: app.node_action(m.group(1), self._body()))
+            if m and m.group(2) == "/mission":
+                return self._run(lambda: app.mission_report(m.group(1), self._body()))
             self._json(404, {"error": "not found"})
 
         def do_DELETE(self):  # noqa: N802
             m = NODE.match(urlsplit(self.path).path)
             if m and not m.group(2):
                 return self._run(lambda: (app.forget(m.group(1)), {"ok": True})[1])
+            if m and (m.group(2) or "").startswith("/inbox/"):
+                return self._run(lambda: (app.inbox_drop(m.group(1), m.group(2)[len("/inbox/"):]), {"ok": True})[1])
             self._json(404, {"error": "not found"})
 
         def _iso(self, head: bool = False) -> None:
