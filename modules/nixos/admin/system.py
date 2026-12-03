@@ -670,10 +670,23 @@ USB_DEV = re.compile(r"^/dev/sd[a-z]{1,3}$")
 AUTOMOUNT = ("/run/media/", "/media/")
 
 
+SYS_BIN = "/run/current-system/sw/bin"
+
+
+def _tool(name: str) -> str:
+    """A system program: the service's own PATH is short (devenv), so fall back to
+    the system profile, where NixOS keeps util-linux."""
+    found = shutil.which(name)
+    if found:
+        return found
+    sys_bin = f"{SYS_BIN}/{name}"
+    return sys_bin if os.access(sys_bin, os.X_OK) else name
+
+
 def _disk(device: str) -> dict:
     """What lsblk says about a disk, read as the homelab user (no root needed)."""
     try:
-        out = subprocess.run(["lsblk", "-J", "-b", "-o", "PATH,TYPE,TRAN,SIZE,VENDOR,MODEL,MOUNTPOINTS", device],
+        out = subprocess.run([_tool("lsblk"), "-J", "-b", "-o", "PATH,TYPE,TRAN,SIZE,VENDOR,MODEL,MOUNTPOINTS", device],
                              capture_output=True, text=True, timeout=20, check=True).stdout
         devs = json.loads(out)["blockdevices"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:

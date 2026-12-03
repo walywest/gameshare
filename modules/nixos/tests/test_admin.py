@@ -334,6 +334,16 @@ if [ -e {t}/corrupt ]; then printf BAD > {t}/written; fi
         job = S.usb_write(self.root, self.DEV, str(self.iso))
         return S.JOBS.view(job["id"])
 
+    def test_lsblk_from_the_system_profile(self):
+        """On the box the service's PATH (devenv) has no util-linux: lsblk is found
+        in the system profile instead."""
+        sysbin = self.tmp / "sw-bin"
+        sysbin.mkdir()
+        (self.bin / "lsblk").rename(sysbin / "lsblk")
+        with mock.patch.object(S, "SYS_BIN", str(sysbin)), \
+                mock.patch.object(S.shutil, "which", return_value=None):
+            self.assertEqual(S._disk(self.DEV)["model"], "SanDisk Ultra")
+
     def test_writes_the_image(self):
         v = self.run_job()
         self.assertEqual(v["state"], "done", v["log"])
