@@ -29,10 +29,22 @@ modules/fitfast/   FitFast downloader (Python), imported with git subtree (histo
   tests/           unittest: manager (fake aria2 + resolver), hosts and link grabber (canned pages)
 modules/nixos/     NixOS admin unit (Python, stdlib only): the box's OS, gated by the root password
   admin/root.py    run a command as root: su (root's password) or sudo, typed into a pty
-  admin/system.py  facts, /etc/nixos files (+ backups), generations, root jobs as systemd units, auto-rollback
+  admin/system.py  facts, /etc/nixos files (+ backups), generations, root jobs as systemd units, auto-rollback,
+                   usb_write (the follower stick: a whole USB disk, an .iso from /nix/store)
   admin/server.py  HTTP API on 127.0.0.1:8790 (/svc/nixos/), sessions, lockout, audit log
   nixosctl.py      CLI client for the API: how an agent drives the box (see "NixOS unit" below)
   tests/           unittest with fake su/sudo/systemd-run/profiles; nothing touches the real system
+nodes/             flake for followers (see "Followers" below): the USB stick and the follower system
+  installer.nix    the stick: NixOS's minimal ISO + homelab-install on tty1
+  install.sh       homelab-install: hello -> plan -> countdown -> disko -> nix copy -> nixos-install
+  follower.nix     a follower: NFS export of /srv/share, hello timer, never sleeps, weekly nix.gc
+  disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
+  common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
+modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
+  nodesvc/service.py  image build, the machines' registry and states (hello, progress, cancel, retry, forget)
+  nodesvc/builds.py   one nix build at a time; GC roots under <share>/.nodes/roots
+  nodesvc/cache.py    harmonia on a private unix socket; /cache/ lets through only the roots' closures
+  tests/           unittest with a fake nix, nix-store and lsblk
 homelab.json       desired state: which services run and how
 devenv.nix         ONE devenv for everything (Go server package, python venv, aria2, unar)
 ```
@@ -125,6 +137,39 @@ The owner's page for the box's NixOS: reading the config, and quick buttons (reb
   - Not NixOS (no `/etc/NIXOS`, no `/run/current-system/nixos-version`): the unit says so in its status and refuses actions, without failing.
 - Test it with `cd modules/nixos && python -m unittest discover tests`. To try the page against a fake NixOS, point the `NIXOS_ADMIN_*` variables (see `system.py`) at a temp config, profiles and fake `su`/`systemd-run`, as the tests do.
 
+## Followers (`nodes/`, `modules/nodes/`)
+
+The box's one disk filled up, so other machines on the LAN become **followers**: they lend their disk, they don't replicate anything. Phase 1 (done): a stick that installs a follower by itself, and each follower exporting its data disk over NFS. Phase 2 (not started): the master mounts them (NFS, soft, automount) and pools them into the share with mergerfs.
+
+- **Builds.** The service runs `nix build --impure path:<repo>/nodes#<attr>`. Per-build values come from `HOMELAB_*` variables (`flake.nix`), so they stay out of git:
+  - `HOMELAB_MASTER`: host:port of the page as followers reach it (the default route's source address, `:8080`).
+  - `HOMELAB_CACHE_KEY`: the cache's public key.
+  - `HOMELAB_NODE`, `HOMELAB_DISK`: the follower's name and target disk.
+
+  On the box, `NODES_NIXPKGS=flake:nixpkgs` (in `homelab.json`) overrides the input with the system's own nixpkgs, so a follower is made of what the master already has. Without it, builds use `nodes/flake.lock`.
+- **Build image:** the ISO, plus a template follower whose closure brings in the shared packages. A machine's own build then takes seconds. It refuses with less than 8 GB free (`NODES_MIN_FREE`).
+- **The stick protocol** (`install.sh`):
+  1. `POST /api/hello` with stage `stick`, the MAC, IP and the disk it picked (the largest non-USB disk of 32 GB or more, by its `/dev/disk/by-id` name).
+  2. The first hello registers the machine and queues its build (`follower` + `follower-disko` for that disk). The reply is `wait`, `install` (with a plan: name, system, disko script, cache URL, countdown) or `hold`.
+  3. During the countdown and the install, `POST /api/progress` carries each step. The reply to a countdown report carries `cancel`.
+  4. Once installed, the follower's timer sends a hello with stage `follower` every minute.
+- **Never erase twice unasked:** a stick that boots on an installed follower, or mid-install, gets `hold` until Retry on the page. Install failures report the step and leave the stick up with SSH open.
+- **State** lives in `<share>/.nodes`. The file API never serves dot-folders.
+  - `nodes.json` and `image.json`;
+  - `roots/`: GC roots of every build;
+  - `cache-key.sec` (0600) and `cache-key.pub`;
+  - `run/`, 0700: harmonia's socket and config;
+  - `tools/harmonia`.
+- **Cache:** harmonia (from the same flake) listens on a unix socket that only the service reaches. `/svc/nodes/cache/` forwards narinfo and NAR requests only for paths in the closures of `roots/` (`cache.py`).
+  - A plain `/svc/cache` would have served any store path to the whole LAN, `/etc` files included.
+  - Forget drops a machine's roots, and with them its paths from the cache.
+- **Writing the stick** goes through the NixOS unit (`POST /svc/nixos/api/usb/write`, root session).
+  - **Device:** `/dev/sdX` only, `lsblk` must say a whole disk with `TRAN=usb`, and nothing may be mounted from it.
+  - **Image:** an `.iso` inside `/nix/store`.
+  - **Checked twice:** the root job checks all of it again before `dd`, since device names change when sticks come and go.
+- **Changing the stick or the master** (`installer.nix`, `install.sh`, `common.nix`, the box's address, the cache key) needs **Rebuild** on the page. The image card says when it's out of date. Followers already installed keep their system; they don't update from the master yet.
+- **Never boot a real machine off the stick as a test,** and never write a real stick, unless the owner is there for it. Rehearse in QEMU (Testing).
+
 ## Rules (each was learned the hard way)
 
 1. **The server must never die from a service or manifest problem.** If the new binary crashes at startup, the bash loop exits, and nobody is at the box to restart it. Fail soft and report on the page.
@@ -149,7 +194,16 @@ export PATH=$(dirname "$(grep -o '/nix/store/[^ "]*/bin/go' "$S" | head -1)"):$P
 (cd client && CGO_ENABLED=0 GOTOOLCHAIN=local go test ./...)
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/fitfast && python -m unittest discover tests'
 devenv shell --no-tui --no-reload -- bash -c 'cd modules/nixos && python -m unittest discover tests'
+devenv shell --no-tui --no-reload -- bash -c 'cd modules/nodes && python -m unittest discover tests'
 ```
+
+**Rehearsing a follower install** (WSL has KVM; `nix build nixpkgs#qemu_kvm nixpkgs#OVMF.fd`):
+
+1. **A homelab with only the nodes service.** Run a local server on 18080 with a manifest holding just that service: a temp repo whose `modules/nodes` and `nodes` are symlinks to the worktree, and `NODES_MASTER=10.0.2.100:8080`, `NODES_COUNTDOWN=20` in its env. Press Build image (`POST /svc/nodes/api/image/build`).
+2. **Boot the image in QEMU.** Attach it as a USB stick (`-device usb-storage,...,bootindex=1`), next to a blank qcow2 disk of 64 GB or more on `virtio-blk-pci` with a `serial=` (it gets a by-id name). Use `-netdev user,restrict=on,guestfwd=tcp:10.0.2.100:8080-cmd:nc -N 127.0.0.1 18080,hostfwd=tcp:127.0.0.1:2222-:22`. `restrict=on` cuts the internet, so everything must come from the cache.
+   - **Gotcha:** a `guestfwd` to `tcp:` takes ONE connection, and Nix's parallel downloads then hang. `cmd:` starts one `nc` per connection.
+3. **Watch it.** The installer's screen is tty1, not serial: use the QEMU monitor's `screendump`. Follow the states in `/svc/nodes/api/status`. `ssh -p 2222 -i ~/.ssh/myhomelab_claude root@127.0.0.1` works on the stick and on the follower.
+4. **After the install:** the stick boots again and must `hold`. Then `device_del` the stick and `system_reset`: the follower boots from its disk and reports `online`. Rehearse cancelling during the countdown, and `-drive if=pflash` with OVMF for EFI.
 
 To try it live without touching port 8080:
 
@@ -171,7 +225,7 @@ go build -C server -o /tmp/hl-server . && GAMESHARE_REPO=$PWD /tmp/hl-server 180
 
 That's how the first homelab rollout was verified (2026-11-10).
 
-## Status (2026-12-01)
+## Status (2026-12-03)
 
 - The box runs the homelab from `main`. Deploys so far were `git push origin main`, then `POST /api/update` (same as `U` in gs); each came back on its own with FitFast healthy.
 - A real FitGirl download (HITMAN WoA, 120 parts) has gone through the page end to end, including extraction. Tests still use only the fakes (rule 3).
@@ -203,4 +257,20 @@ That's how the first homelab rollout was verified (2026-11-10).
   - **SSH:** key-only.
   - **The owner's config repo:** these changes are committed there as `075f1a0` (local, not pushed to GitHub).
 - The NixOS unit's auto-rollback was exercised for real on 2026-12-01: three switches, each verified and then confirmed.
+- **Disk space on the box** (2026-12-03): `/nix/store` was 47 GB on a 256 GB disk at 96%.
+  - The running system needs 16.5 GiB (the desktop and dev stack). Generations 53–55 held 15.4 GiB on their own.
+  - With the owner's approval, deleting them and a GC freed 20.3 GiB, leaving 33 GB free. Generations 56 and 57 stay.
+  - A weekly `nix.gc --delete-older-than 7d` already sits in the owner's `modules/nix.nix`. It would have caught those generations later: each was still current or recent at the last weekly run.
+- **Followers, phase 1** (2026-12-03), rehearsed in QEMU on WSL as described under Testing. Both machines had no internet, so everything came through the master's cache.
+  - **BIOS** (SeaBIOS, node1): hello → build (11 s) → countdown → partition, copy 2.2 GB (about 25 s) and bootloader. That's about 1 min after the countdown.
+    - With the stick still in, it held. Booted from its disk, it reported `online`.
+    - Checked over SSH: no failed units, `/srv/share` exported to the master only, a 2.5 GB store, the GC, optimise and hello timers, key-only SSH, sleep masked. Turned off, it showed `offline` after 3 min.
+  - **EFI** (OVMF, node2): Cancel during the countdown stopped it, with nothing on the disk. Retry installed it, and it booted from its disk through `\EFI\BOOT\BOOTX64.EFI`.
+  - **Failures:** an install whose copy failed reported the step. On the next boot the stick held until Retry.
+  - **Not yet:**
+    - real hardware;
+    - writing a real stick: `usb_write` is tested only with a fake `dd`, so the first real stick should be written with the owner there;
+    - machines that only have Wi-Fi: the stick needs a cable;
+    - building the image on the box itself, the first time with `flake:nixpkgs`;
+    - phase 2 (mounting and pooling).
 - Ideas that weren't asked for: a gs FitFast pane (the owner chose the page instead), and auth for any internet exposure (the owner said LAN only "for now").

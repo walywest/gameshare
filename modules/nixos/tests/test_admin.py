@@ -275,6 +275,90 @@ class Activation(Base):
         self.assertEqual(S.JOBS.view(job["id"])["state"], "done")
 
 
+class UsbWrite(Base):
+    """Writing the follower stick. The fake dd copies into a file and never opens
+    the device; the devices named don't exist."""
+
+    DEV = "/dev/sdzz"
+
+    def setUp(self):
+        super().setUp()
+        t = self.tmp
+        self.nixstore = t / "nix-store"
+        (self.nixstore / "abc-iso" / "iso").mkdir(parents=True)
+        self.iso = self.nixstore / "abc-iso" / "iso" / "nixos.iso"
+        self.iso.write_bytes(b"ISO" * 1000)
+        p = mock.patch.object(S, "STORE", self.nixstore)
+        p.start()
+        self.addCleanup(p.stop)
+        self.disk(tran="usb", mount=None)
+        script(self.bin / "lsblk", f'''
+case "$*" in
+  *-J*) cat {t}/lsblk.json ;;
+  *TYPE,TRAN*) cat {t}/typetran ;;
+  *MOUNTPOINT*) cat {t}/mounts ;;
+esac
+''')
+        script(self.bin / "dd", f'''
+for a in "$@"; do case "$a" in if=*) i="${{a#if=}}";; of=*) echo "$a" > {t}/dd-of;; esac; done
+cp "$i" {t}/written
+''')
+
+    def disk(self, tran="usb", mount=None, type_="disk", size=32 << 30):
+        child = {"path": self.DEV + "1", "type": "part", "mountpoint": mount}
+        (self.tmp / "lsblk.json").write_text(json.dumps({"blockdevices": [
+            {"path": self.DEV, "type": type_, "tran": tran, "size": size, "vendor": "SanDisk",
+             "model": "Ultra", "mountpoint": None, "children": [child]}]}))
+        (self.tmp / "typetran").write_text(f"{type_} {tran}\n")
+        (self.tmp / "mounts").write_text("\n" + (mount or "") + "\n")
+
+    def test_writes_the_image(self):
+        job = S.usb_write(self.root, self.DEV, str(self.iso))
+        v = S.JOBS.view(job["id"])
+        self.assertEqual(v["state"], "done", v["log"])
+        self.assertIn("SanDisk Ultra", v["title"])
+        self.assertEqual((self.tmp / "written").read_bytes(), self.iso.read_bytes())
+        self.assertEqual((self.tmp / "dd-of").read_text().strip(), f"of={self.DEV}")
+        self.assertIn("the stick is ready", v["log"])
+
+    def test_refuses_before_asking_root(self):
+        cases = [("/dev/nvme0n1", str(self.iso), "USB stick"),
+                 ("/dev/sda1", str(self.iso), "USB stick"),
+                 (self.DEV, str(self.tmp / "elsewhere.iso"), "Nix store"),
+                 (self.DEV, str(self.nixstore / "abc-iso"), "Nix store")]
+        (self.tmp / "elsewhere.iso").write_text("x")
+        for dev, img, why in cases:
+            with self.assertRaises(S.ActionError) as e:
+                S.usb_write(self.root, dev, img)
+            self.assertIn(why, str(e.exception))
+        self.disk(tran="sata")
+        with self.assertRaises(S.ActionError):
+            S.usb_write(self.root, self.DEV, str(self.iso))
+        self.disk(mount="/run/media/x/STICK")
+        with self.assertRaises(S.ActionError) as e:
+            S.usb_write(self.root, self.DEV, str(self.iso))
+        self.assertIn("mounted", str(e.exception))
+        self.disk(size=100)
+        with self.assertRaises(S.ActionError) as e:
+            S.usb_write(self.root, self.DEV, str(self.iso))
+        self.assertIn("doesn't fit", str(e.exception))
+        self.assertEqual(self.root.commands, [])
+
+    def test_root_checks_again(self):
+        """Between the check and the write, the stick was swapped for another disk."""
+        (self.tmp / "typetran").write_text("disk sata\n")
+        job = S.usb_write(self.root, self.DEV, str(self.iso))
+        v = S.JOBS.view(job["id"])
+        self.assertEqual(v["state"], "failed")
+        self.assertIn("not a whole USB disk", v["log"])
+        self.assertFalse((self.tmp / "written").exists())
+        (self.tmp / "typetran").write_text("disk usb\n")
+        (self.tmp / "mounts").write_text("/mnt\n")
+        v = S.JOBS.view(S.usb_write(self.root, self.DEV, str(self.iso))["id"])
+        self.assertIn("something mounted", v["log"])
+        self.assertFalse((self.tmp / "written").exists())
+
+
 class Api(Base):
     def setUp(self):
         super().setUp()

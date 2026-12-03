@@ -1,0 +1,145 @@
+"""HTTP API of the nodes service (stdlib only). Bound to 127.0.0.1; the homelab
+server proxies it at /svc/nodes/.
+
+  GET  /api/status                  image, sticks in this box, machines, cache
+  GET  /api/image/log               the image build's log
+  POST /api/image/build             build (or rebuild) the stick's image
+  POST /api/hello                   from a stick (stage "stick") or a follower
+  POST /api/progress                from a stick, during its install
+  POST /api/nodes/<name>/cancel     stop an install before it erases anything
+  POST /api/nodes/<name>/retry      after a cancel or a failure
+  DELETE /api/nodes/<name>          forget a machine
+  GET  /cache/...                   the package cache, for what followers are made of
+
+Writing a stick isn't here: it needs root, so the NixOS unit does it
+(POST /svc/nixos/api/usb/write), with the ISO path from /api/status.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shutil
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from .service import App, Refused
+
+log = logging.getLogger("nodes")
+MAX_BODY = 1 << 20
+NODE = re.compile(r"^/api/nodes/(node[0-9]{1,3})(/cancel|/retry)?$")
+
+
+def make_handler(app: App):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "homelab-nodes"
+
+        def log_message(self, fmt, *args):  # noqa: N802 (quiet: the stick polls every 5 s)
+            pass
+
+        def _json(self, code: int, data) -> None:
+            body = json.dumps(data).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _body(self) -> dict:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_BODY:
+                raise ValueError("body too large")
+            data = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object")
+            return data
+
+        def _run(self, fn) -> None:
+            try:
+                self._json(200, fn())
+            except Refused as e:
+                self._json(HTTPStatus.CONFLICT, {"error": str(e)})
+            except KeyError as e:
+                self._json(HTTPStatus.NOT_FOUND, {"error": f"no machine {e}"})
+            except ValueError as e:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            except Exception as e:
+                log.exception("request %s", self.path)
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+        def do_GET(self):  # noqa: N802
+            u = urlsplit(self.path)
+            if u.path.startswith("/cache/"):
+                return self._cache(u.path[len("/cache"):], u.query)
+            if u.path == "/api/status":
+                return self._run(app.status)
+            if u.path == "/api/image/log":
+                return self._run(lambda: {"lines": list(app.image_log), **app.image_info()})
+            self._json(404, {"error": "not found"})
+
+        def do_HEAD(self):  # noqa: N802
+            u = urlsplit(self.path)
+            if u.path.startswith("/cache/"):
+                return self._cache(u.path[len("/cache"):], u.query, head=True)
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            path = urlsplit(self.path).path
+            if path == "/api/hello":
+                return self._run(lambda: app.hello(self._body()))
+            if path == "/api/progress":
+                return self._run(lambda: app.progress(self._body()))
+            if path == "/api/image/build":
+                return self._run(lambda: (app.build_image(), {"ok": True})[1])
+            m = NODE.match(path)
+            if m and m.group(2) == "/cancel":
+                return self._run(lambda: (app.cancel(m.group(1)), {"ok": True})[1])
+            if m and m.group(2) == "/retry":
+                return self._run(lambda: (app.retry(m.group(1)), {"ok": True})[1])
+            self._json(404, {"error": "not found"})
+
+        def do_DELETE(self):  # noqa: N802
+            m = NODE.match(urlsplit(self.path).path)
+            if m and not m.group(2):
+                return self._run(lambda: (app.forget(m.group(1)), {"ok": True})[1])
+            self._json(404, {"error": "not found"})
+
+        def _cache(self, path: str, query: str, head: bool = False) -> None:
+            if not app.cache.allowed_request(path, query):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                r = app.cache.forward("HEAD" if head else "GET", path, query)
+            except OSError as e:
+                return self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"cache: {e}"})
+            self.send_response(r.status)
+            for h in ("Content-Type", "Content-Length"):
+                if r.getheader(h):
+                    self.send_header(h, r.getheader(h))
+            self.end_headers()
+            if not head:
+                try:
+                    shutil.copyfileobj(r, self.wfile, 1 << 20)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            r.close()
+
+    return Handler
+
+
+def serve(host: str, port: int, app: App | None = None) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    app = app or App()
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    httpd.daemon_threads = True
+    log.info("nodes: listening on %s:%d, state in %s, followers find the homelab at %s",
+             host, port, app.state, app.master())
+    try:
+        httpd.serve_forever()
+    finally:
+        app.cache.stop()

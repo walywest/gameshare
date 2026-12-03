@@ -1,0 +1,369 @@
+"""The nodes service: the stick's image, the machines that booted it, and the
+followers they became. State lives in <share>/.nodes (NODES_STATE):
+
+  image.json       the last image built: its ISO, the master and cache key baked in
+  nodes.json       machines by MAC address (names, install progress, last hello)
+  roots/           GC roots of what was built; the cache serves their closures only
+  cache-key.sec    the cache's signing key (0600), and .pub
+
+A machine's life, as `state`:
+  building -> ready -> countdown -> partitioning -> copying -> installing -> rebooting
+  -> online (a follower said hello) / offline (no hello for OFFLINE_S)
+  side exits: build-failed, cancelled, failed (Retry goes back to ready).
+The stick asks with POST /api/hello and reports with POST /api/progress (install.sh).
+"""
+from __future__ import annotations
+
+import collections
+import glob
+import logging
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+from . import util as U
+from .builds import Builder, BuildError
+from .cache import Cache
+
+log = logging.getLogger("nodes")
+
+MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+DISK = re.compile(r"^/dev/[A-Za-z0-9/_.:+@-]{1,200}$")
+NAME = re.compile(r"^node[0-9]{1,3}$")
+MAX_NODES = 64
+OFFLINE_S = 180
+LOG_LINES = 60
+
+STICK_STEPS = ("countdown", "cancelled", "partitioning", "copying", "installing", "rebooting", "failed")
+ERASING = ("partitioning", "copying", "installing")
+
+
+class Refused(Exception):
+    """A request that can't be done now; the message says why."""
+
+
+def _text(v, n: int = 300) -> str:
+    return str(v if v is not None else "")[:n]
+
+
+def _int(v) -> int:
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+class App:
+    def __init__(self, state: Path = U.STATE, flake: Path = U.FLAKE, nixpkgs: str = U.NIXPKGS,
+                 master: str = "", countdown: int = U.COUNTDOWN_S, min_free: int = U.MIN_FREE,
+                 start_cache: bool = True) -> None:
+        self.state, self.flake = Path(state), Path(flake)
+        self.state.mkdir(parents=True, exist_ok=True)
+        self._master = master
+        self.countdown, self.min_free = countdown, min_free
+        self.lock = threading.RLock()
+        self.nodes: dict[str, dict] = U.read_json(self.state / "nodes.json", {})
+        self.image: dict = U.read_json(self.state / "image.json", {})
+        self.image_job = {"state": "idle", "error": "", "started": 0.0, "finished": 0.0}
+        self.image_log: collections.deque[str] = collections.deque(maxlen=400)
+        self.builder = Builder(self.state, self.flake, nixpkgs)
+        self.cache = Cache(self.state, self.builder, start=start_cache)
+        with self.lock:
+            for n in self.nodes.values():  # a build cut short by a restart
+                if n.get("state") == "building":
+                    self._queue_node(n)
+
+    def master(self) -> str:
+        return self._master or U.master_address()
+
+    def _save(self) -> None:
+        U.write_json(self.state / "nodes.json", self.nodes)
+
+    # ── the stick's image ────────────────────────────────────────────────────
+    def build_image(self) -> None:
+        with self.lock:
+            if self.image_job["state"] == "building":
+                raise Refused("the image is already being built")
+            free = U.nix_free()
+            if free < self.min_free:
+                raise Refused(f"only {free >> 30} GB free for /nix/store; building needs "
+                              f"{self.min_free >> 30} GB. Free some space first")
+            self.image_job = {"state": "building", "error": "", "started": time.time(), "finished": 0.0}
+            self.image_log.clear()
+        self.builder.submit("the stick's image", self._image_job)
+
+    def _image_job(self) -> None:
+        say = self.image_log.append
+        try:
+            key = U.ensure_key(self.state)
+            master = self.master()
+            env = {"HOMELAB_MASTER": master, "HOMELAB_CACHE_KEY": key,
+                   "HOMELAB_NODE": "node0", "HOMELAB_DISK": "/dev/sda"}
+            say(f"The stick finds the homelab at {master}.")
+            (iso_dir,) = self.builder.build(["installer"], self.builder.roots / "image", env, say)
+            isos = sorted(glob.glob(os.path.join(iso_dir, "iso", "*.iso")))
+            if not isos:
+                raise BuildError(f"no .iso in {iso_dir}")
+            # A follower as a template: the packages every follower shares get here now,
+            # so a machine's own build later takes seconds.
+            say("Building a follower's system, so a machine's own build is quick.")
+            self.builder.build(["follower"], self.builder.roots / "template", env, say)
+            iso = os.path.realpath(isos[0])
+            image = {"iso": iso, "name": os.path.basename(iso), "size": os.path.getsize(iso),
+                     "built": time.time(), "master": master, "cacheKey": key}
+            U.write_json(self.state / "image.json", image)
+            with self.lock:
+                self.image = image
+                self.image_job.update(state="idle", finished=time.time())
+            say("Done.")
+        except Exception as e:
+            say(f"FAILED: {e}")
+            with self.lock:
+                self.image_job.update(state="failed", error=str(e), finished=time.time())
+        self.cache.refresh()
+
+    def image_info(self) -> dict:
+        with self.lock:
+            info = {**self.image_job, **({"image": dict(self.image)} if self.image.get("iso") else {})}
+            if self.image.get("iso"):
+                stale = []
+                if not os.path.exists(self.image["iso"]):
+                    stale.append("its file is gone")
+                if self.image.get("master") != self.master():
+                    stale.append(f"it looks for the homelab at {self.image.get('master')}, "
+                                 f"which is now at {self.master()}")
+                try:
+                    if self.image.get("cacheKey") != U.ensure_key(self.state):
+                        stale.append("the cache's key changed")
+                except Exception:
+                    pass
+                info["stale"] = "; ".join(stale)
+            return info
+
+    # ── machines ─────────────────────────────────────────────────────────────
+    def _next_name(self) -> str:
+        used = {n["name"] for n in self.nodes.values()}
+        i = 1
+        while f"node{i}" in used:
+            i += 1
+        return f"node{i}"
+
+    def _by_name(self, name: str) -> tuple[str, dict]:
+        for mac, n in self.nodes.items():
+            if n["name"] == name:
+                return mac, n
+        raise KeyError(name)
+
+    def _log(self, n: dict, line: str) -> None:
+        n.setdefault("log", []).append(f"{time.strftime('%H:%M:%S')} {line}")
+        del n["log"][:-LOG_LINES]
+
+    def _queue_node(self, n: dict) -> None:
+        n.update(state="building", error="")
+        self.builder.submit(n["name"], lambda mac=n["mac"]: self._node_job(mac))
+
+    def _node_job(self, mac: str) -> None:
+        with self.lock:
+            n = self.nodes.get(mac)
+            if not n or n.get("state") != "building":
+                return
+            name, disk = n["name"], n["disk"]["path"]
+        lines: collections.deque[str] = collections.deque(maxlen=20)
+        try:
+            env = {"HOMELAB_MASTER": self.master(), "HOMELAB_CACHE_KEY": U.ensure_key(self.state),
+                   "HOMELAB_NODE": name, "HOMELAB_DISK": disk}
+            system, disko = self.builder.build(["follower", "follower-disko"],
+                                               self.builder.roots / name, env, lines.append)
+            err = ""
+        except Exception as e:
+            system = disko = ""
+            err = str(e)
+        self.cache.refresh()
+        with self.lock:
+            n = self.nodes.get(mac)
+            if not n or n.get("name") != name:  # forgotten meanwhile
+                self.builder.drop(name)
+                return
+            if err:
+                n.update(state="build-failed", error=err)
+                for line in lines:
+                    self._log(n, line)
+                self._log(n, f"building its system failed: {err}")
+            else:
+                n.update(state="ready", system=system, disko=disko, builtDisk=disk, error="")
+                self._log(n, "its system is built")
+            self._save()
+
+    def hello(self, body: dict) -> dict:
+        mac = _text(body.get("mac")).lower()
+        if not MAC.match(mac):
+            raise ValueError("bad mac")
+        now = time.time()
+        with self.lock:
+            n = self.nodes.get(mac)
+            if body.get("stage") == "follower":
+                return self._follower_hello(mac, n, body, now)
+            disk = body.get("target") or {}
+            if not DISK.match(_text(disk.get("path"))):
+                raise ValueError("bad target disk")
+            facts = {"ip": _text(body.get("ip"), 64), "cpu": _text(body.get("cpu"), 120),
+                     "ram": _int(body.get("ram")), "lastSeen": now,
+                     "disk": {"path": _text(disk["path"]), "model": _text(disk.get("model"), 80),
+                              "size": _int(disk.get("size"))}}
+            if n is None:
+                if len(self.nodes) >= MAX_NODES:
+                    raise Refused("too many machines; forget some on the page")
+                n = {"mac": mac, "name": self._next_name(), "first": now, "installed": False, **facts}
+                self.nodes[mac] = n
+                self._log(n, f"booted the stick ({facts['ip']}); building its system")
+                self._queue_node(n)
+                self._save()
+            else:
+                n.update(facts)
+            name, state = n["name"], n["state"]
+            if n.get("installed"):
+                return {"action": "hold", "retry": True,
+                        "message": f"This machine is already {name}: nothing to do. Take the stick out "
+                                   "and restart it. (Forget it on the homelab page to install it again.)"}
+            if state in ("ready", "countdown") and n.get("builtDisk") != n["disk"]["path"]:
+                self._log(n, f"its disk is now {n['disk']['path']}; building again")
+                self._queue_node(n)
+                self._save()
+                state = n["state"]
+            if state == "building":
+                return {"action": "wait", "message": f"The homelab is preparing {name}'s system..."}
+            if state == "build-failed":
+                return {"action": "hold", "retry": True,
+                        "message": f"Building {name}'s system failed on the homelab: see its page. "
+                                   "Retry there."}
+            if state == "cancelled":
+                return {"action": "hold", "retry": True,
+                        "message": f"{name}'s install was cancelled. Retry on the homelab page to install."}
+            if state in ERASING or state in ("failed", "rebooting"):
+                # It restarted mid-install, or after a failure: don't erase again unasked.
+                if state != "failed":
+                    n["state"] = "failed"
+                    self._log(n, f"booted the stick again during {state}")
+                    self._save()
+                return {"action": "hold", "retry": True,
+                        "message": f"{name}'s last install didn't finish. Retry on the homelab page to "
+                                   "install again."}
+            # ready (or countdown again after a cancel at the machine)
+            if state != "countdown":
+                n["state"] = "countdown"
+                n["cancel"] = False
+                self._log(n, "the stick has its plan; counting down")
+                self._save()
+            return {"action": "install", "message": f"This machine becomes {name}.",
+                    "plan": {"name": name, "system": n["system"], "disko": n["disko"],
+                             "cache": f"http://{self.master()}/svc/nodes/cache",
+                             "countdown": self.countdown}}
+
+    def _follower_hello(self, mac: str, n: dict | None, body: dict, now: float) -> dict:
+        name = _text(body.get("name"), 16)
+        if n is None:
+            if not NAME.match(name) or len(self.nodes) >= MAX_NODES:
+                raise ValueError("unknown follower")
+            n = {"mac": mac, "name": name, "first": now}
+            self.nodes[mac] = n
+            self._log(n, "a follower this homelab didn't know said hello")
+        data = body.get("data") or {}
+        was = n.get("state")
+        n.update(installed=True, state="online", lastSeen=now, ip=_text(body.get("ip"), 64),
+                 uptime=_int(body.get("uptime")), running=_text(body.get("system")),
+                 data={"size": _int(data.get("size")), "free": _int(data.get("free"))}, error="")
+        if was != "online":
+            self._log(n, "online")
+        self._save()
+        return {"ok": True}
+
+    def progress(self, body: dict) -> dict:
+        mac = _text(body.get("mac")).lower()
+        step = _text(body.get("step"), 20)
+        with self.lock:
+            n = self.nodes.get(mac)
+            if n is None or step not in STICK_STEPS:
+                raise ValueError("unknown machine or step")
+            if n.get("installed"):
+                return {"cancel": True}
+            n["lastSeen"] = time.time()
+            n["done"], n["total"] = _int(body.get("done")), _int(body.get("total"))
+            msg = _text(body.get("message"), 500)
+            if step == "countdown" and n.get("cancel"):
+                n.update(state="cancelled", cancel=False)
+                self._log(n, "cancelled on the page during the countdown")
+                self._save()
+                return {"cancel": True}
+            if step != n.get("state") or step == "failed":
+                self._log(n, msg or step)
+            n["state"], n["step"] = step, msg
+            n["error"] = msg if step == "failed" else ""
+            if step == "rebooting":
+                n["installed"] = True
+            self._save()
+            return {"cancel": False}
+
+    def cancel(self, name: str) -> None:
+        with self.lock:
+            _, n = self._by_name(name)
+            state = n.get("state")
+            if state == "countdown":
+                n["cancel"] = True  # the stick asks every 5 s
+                self._log(n, "cancel asked on the page")
+            elif state in ("building", "ready", "build-failed", "failed"):
+                n["state"] = "cancelled"
+                self._log(n, "cancelled on the page")
+            elif state in ERASING or state == "rebooting":
+                raise Refused(f"too late: {name} is already {state}")
+            else:
+                raise Refused(f"{name} isn't installing")
+            self._save()
+
+    def retry(self, name: str) -> None:
+        with self.lock:
+            _, n = self._by_name(name)
+            state = n.get("state")
+            if n.get("installed") or state not in ("cancelled", "failed", "build-failed"):
+                raise Refused(f"{name} has nothing to retry")
+            if state == "build-failed" or not (n.get("system") and os.path.exists(n["system"])):
+                self._queue_node(n)
+            else:
+                n.update(state="ready", error="", step="")
+            self._log(n, "retry asked on the page")
+            self._save()
+
+    def forget(self, name: str) -> None:
+        with self.lock:
+            mac, n = self._by_name(name)
+            if n.get("state") in ERASING:
+                raise Refused(f"{name} is installing; wait for it to finish or fail")
+            del self.nodes[mac]
+            self.builder.drop(name)
+            self._save()
+        self.cache.refresh()
+
+    def node_list(self) -> list[dict]:
+        now = time.time()
+        out = []
+        with self.lock:
+            for n in sorted(self.nodes.values(), key=lambda n: (len(n["name"]), n["name"])):
+                v = {k: n.get(k) for k in ("name", "mac", "ip", "cpu", "ram", "disk", "data", "state",
+                                           "step", "done", "total", "error", "installed", "lastSeen",
+                                           "first", "uptime", "log")}
+                if n.get("installed") and now - (n.get("lastSeen") or 0) > OFFLINE_S and n.get("state") == "online":
+                    v["state"] = "offline"
+                if n.get("state") == "countdown" and n.get("cancel"):
+                    v["step"] = "cancel asked; the stick stops within 5 s"
+                out.append(v)
+        return out
+
+    def status(self) -> dict:
+        try:
+            sticks, sticks_error = U.sticks(), ""
+        except Exception as e:
+            sticks, sticks_error = [], str(e)
+        return {"master": self.master(), "image": self.image_info(), "building": self.builder.busy,
+                "free": U.nix_free(), "minFree": self.min_free, "countdown": self.countdown, "sticks": sticks,
+                "sticksError": sticks_error, "nodes": self.node_list(), "cache": self.cache.info()}

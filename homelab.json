@@ -21,6 +21,16 @@
       "port": 8790,
       "health": "/api/status",
       "watch": ["modules/nixos"]
+    },
+    "nodes": {
+      "title": "Followers",
+      "dir": "modules/nodes",
+      "run": ["python", "nodes_service.py", "--host", "127.0.0.1", "--port", "8791"],
+      "env": { "NODES_STATE": "${ROOT}/.nodes", "NODES_NIXPKGS": "flake:nixpkgs", "PYTHONUNBUFFERED": "1" },
+      "devenv": true,
+      "port": 8791,
+      "health": "/api/status",
+      "watch": ["modules/nodes", "nodes"]
     }
   }
 }

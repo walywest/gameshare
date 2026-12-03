@@ -1,0 +1,382 @@
+"""Tests for the nodes service, with a fake nix, nix-store and lsblk on PATH.
+Nothing here builds anything real or touches a disk.
+
+    cd modules/nodes && python -m unittest discover tests
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from nodesvc import service as S  # noqa: E402
+from nodesvc import util as U  # noqa: E402
+from nodesvc.server import make_handler  # noqa: E402
+
+FAKE_NIX = r'''#!/usr/bin/env python3
+"""Fake nix: build makes store-like dirs and out-links; key prints fake keys."""
+import hashlib, json, os, sys
+args = sys.argv[1:]
+while args and args[0] == "--extra-experimental-features":
+    args = args[2:]
+log = os.environ["FAKE_LOG"]
+if args[:2] == ["key", "generate-secret"]:
+    print("homelab-1:SECRET"); sys.exit(0)
+if args[:2] == ["key", "convert-secret-to-public"]:
+    print("homelab-1:PUBLIC"); sys.exit(0)
+assert args[0] == "build", args
+link = args[args.index("--out-link") + 1]
+attrs = [a.split("#", 1)[1] for a in args if a.startswith("path:")]
+env = {k: v for k, v in os.environ.items() if k.startswith("HOMELAB_")}
+with open(log, "a") as f:
+    f.write(json.dumps({"attrs": attrs, "env": env, "override": "--override-input" in args}) + "\n")
+print("building '/nix/store/x.drv'...")
+fail = os.environ.get("FAKE_FAIL", "")
+if fail and fail in attrs:
+    print("error: builder for '/nix/store/x.drv' failed with exit code 1"); sys.exit(1)
+store = os.environ["FAKE_STORE"]
+for i, a in enumerate(attrs):
+    h = hashlib.sha256(json.dumps([a, env.get("HOMELAB_NODE"), env.get("HOMELAB_DISK")]).encode()).hexdigest()
+    h = "".join("0123456789abcdfghijklmnpqrsvwxyz"[int(c, 16)] for c in h[:32])
+    out = os.path.join(store, f"{h}-{a}")
+    os.makedirs(out, exist_ok=True)
+    if a == "installer":
+        os.makedirs(os.path.join(out, "iso"), exist_ok=True)
+        open(os.path.join(out, "iso", "nixos-minimal-test.iso"), "w").write("iso")
+    l = link if i == 0 else f"{link}-{i}"
+    if os.path.lexists(l): os.unlink(l)
+    os.symlink(out, l)
+'''
+
+FAKE_NIX_STORE = r'''#!/usr/bin/env python3
+import sys
+paths = sys.argv[3:]
+for p in paths: print(p)
+print("/nix/store/" + "s" * 32 + "-glibc")
+'''
+
+LSBLK = {"blockdevices": [
+    {"name": "nvme0n1", "path": "/dev/nvme0n1", "size": 256060514304, "type": "disk", "tran": "nvme",
+     "children": [{"name": "nvme0n1p2", "mountpoints": ["/", "/nix/store"]}]},
+    {"name": "sdb", "path": "/dev/sdb", "size": 30765219840, "type": "disk", "tran": "usb", "rm": True,
+     "vendor": "SanDisk ", "model": "Ultra Fit", "mountpoints": [None],
+     "children": [{"name": "sdb1", "mountpoints": ["/run/media/x/STICK"]}]},
+    {"name": "sdc", "path": "/dev/sdc", "size": 1000204886016, "type": "disk", "tran": "usb",
+     "model": "Backup", "children": [{"name": "sdc1", "mountpoints": ["[SWAP]"]}]},
+]}
+
+
+def stick_hello(mac="52:54:00:12:34:56", disk="/dev/disk/by-id/ata-WDC_1", **kw):
+    return {"stage": "stick", "mac": mac, "ip": "192.168.1.40", "cpu": "Intel", "ram": 8 << 30,
+            "target": {"path": disk, "model": "WDC", "size": 500 << 30}, **kw}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nodes-test-"))
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        for name, text in (("nix", FAKE_NIX), ("nix-store", FAKE_NIX_STORE)):
+            (bin_ / name).write_text(text)
+            (bin_ / name).chmod(0o755)
+        (self.tmp / "store").mkdir()
+        self.env = {"PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_STORE": str(self.tmp / "store"),
+                    "FAKE_LOG": str(self.tmp / "nix.log"), "FAKE_FAIL": ""}
+        self.saved = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        self.sticks = U.sticks
+        U.sticks = lambda lsblk_json=None: []  # never run the real lsblk
+        self.app = self.make_app()
+
+    def make_app(self, **kw):
+        kw = {"state": self.tmp / "state", "flake": self.tmp / "flake", "nixpkgs": "",
+              "master": "192.168.1.11:8080", "countdown": 60, "min_free": 0, "start_cache": False, **kw}
+        return S.App(**kw)
+
+    def tearDown(self):
+        U.sticks = self.sticks
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def drain(self):
+        self.app.builder.jobs.join()
+
+    def builds(self):
+        p = self.tmp / "nix.log"
+        return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+    def install_plan(self, **kw):
+        self.assertEqual(self.app.hello(stick_hello(**kw))["action"], "wait")
+        self.drain()
+        r = self.app.hello(stick_hello(**kw))
+        self.assertEqual(r["action"], "install", r)
+        return r
+
+
+class TestMachines(Base):
+    def test_first_hello_builds_then_plans(self):
+        r = self.app.hello(stick_hello())
+        self.assertEqual(r["action"], "wait")
+        self.assertIn("node1", r["message"])
+        self.drain()
+        b = self.builds()[-1]
+        self.assertEqual(b["attrs"], ["follower", "follower-disko"])
+        self.assertEqual(b["env"]["HOMELAB_NODE"], "node1")
+        self.assertEqual(b["env"]["HOMELAB_DISK"], "/dev/disk/by-id/ata-WDC_1")
+        self.assertEqual(b["env"]["HOMELAB_MASTER"], "192.168.1.11:8080")
+        self.assertEqual(b["env"]["HOMELAB_CACHE_KEY"], "homelab-1:PUBLIC")
+        r = self.app.hello(stick_hello())
+        self.assertEqual(r["action"], "install")
+        plan = r["plan"]
+        self.assertEqual(plan["name"], "node1")
+        self.assertTrue(plan["system"].endswith("-follower"))
+        self.assertTrue(plan["disko"].endswith("-follower-disko"))
+        self.assertEqual(plan["cache"], "http://192.168.1.11:8080/svc/nodes/cache")
+        self.assertEqual(plan["countdown"], 60)
+        self.assertEqual(self.app.node_list()[0]["state"], "countdown")
+        # its roots keep the builds alive, and the cache may now serve them
+        roots = sorted(p.name for p in (self.tmp / "state" / "roots").iterdir())
+        self.assertEqual(roots, ["node1", "node1-1"])
+        self.assertIn(Path(plan["system"]).name[:32], self.app.cache.allowed)
+        # the registry survives a restart
+        again = self.make_app()
+        self.assertEqual(again.node_list()[0]["name"], "node1")
+
+    def test_second_machine_gets_next_name(self):
+        self.install_plan()
+        r = self.app.hello(stick_hello(mac="52:54:00:00:00:02"))
+        self.assertIn("node2", r["message"])
+
+    def test_bad_input_refused(self):
+        for bad in (stick_hello(mac="nope"), stick_hello(disk="/dev/sda; reboot"),
+                    stick_hello(disk="sda"), stick_hello(disk="/dev/$(id)")):
+            with self.assertRaises(ValueError):
+                self.app.hello(bad)
+        with self.assertRaises(ValueError):
+            self.app.progress({"mac": "52:54:00:12:34:56", "step": "countdown"})  # unknown machine
+        self.assertEqual(self.builds(), [])
+
+    def test_cancel_during_countdown(self):
+        self.install_plan()
+        self.assertEqual(self.app.progress({"mac": "52:54:00:12:34:56", "step": "countdown"}),
+                         {"cancel": False})
+        self.app.cancel("node1")
+        self.assertEqual(self.app.progress({"mac": "52:54:00:12:34:56", "step": "countdown"}),
+                         {"cancel": True})
+        self.assertEqual(self.app.node_list()[0]["state"], "cancelled")
+        r = self.app.hello(stick_hello())
+        self.assertEqual((r["action"], r["retry"]), ("hold", True))
+        self.app.retry("node1")
+        self.assertEqual(self.app.hello(stick_hello())["action"], "install")
+        self.assertEqual(len(self.builds()), 1)  # the retry reused the build
+
+    def test_cancel_at_the_machine(self):
+        self.install_plan()
+        self.app.progress({"mac": "52:54:00:12:34:56", "step": "cancelled", "message": "cancelled at the machine"})
+        self.assertEqual(self.app.hello(stick_hello())["action"], "hold")
+
+    def test_install_then_hold(self):
+        self.install_plan()
+        mac = "52:54:00:12:34:56"
+        for step in ("partitioning", "copying", "installing"):
+            self.app.progress({"mac": mac, "step": step, "done": 5, "total": 10})
+            with self.assertRaises(S.Refused):
+                self.app.cancel("node1")
+            with self.assertRaises(S.Refused):
+                self.app.forget("node1")
+        self.app.progress({"mac": mac, "step": "rebooting"})
+        n = self.app.node_list()[0]
+        self.assertTrue(n["installed"])
+        # the stick left in: it must not erase the follower again
+        r = self.app.hello(stick_hello())
+        self.assertEqual(r["action"], "hold")
+        self.assertIn("already node1", r["message"])
+        # the follower reports in
+        self.app.hello({"stage": "follower", "mac": mac, "name": "node1", "ip": "192.168.1.40",
+                        "system": "/nix/store/x", "data": {"size": 400 << 30, "free": 399 << 30}, "uptime": 30})
+        n = self.app.node_list()[0]
+        self.assertEqual((n["state"], n["data"]["free"]), ("online", 399 << 30))
+        self.app.nodes[mac]["lastSeen"] -= S.OFFLINE_S + 1
+        self.assertEqual(self.app.node_list()[0]["state"], "offline")
+
+    def test_reboot_mid_install_does_not_erase_again(self):
+        self.install_plan()
+        self.app.progress({"mac": "52:54:00:12:34:56", "step": "copying"})
+        r = self.app.hello(stick_hello())
+        self.assertEqual(r["action"], "hold")
+        self.assertEqual(self.app.node_list()[0]["state"], "failed")
+        self.app.retry("node1")
+        self.assertEqual(self.app.hello(stick_hello())["action"], "install")
+
+    def test_build_failure_and_retry(self):
+        os.environ["FAKE_FAIL"] = "follower-disko"
+        self.app.hello(stick_hello())
+        self.drain()
+        n = self.app.node_list()[0]
+        self.assertEqual(n["state"], "build-failed")
+        self.assertIn("failed with exit code 1", n["error"])
+        self.assertEqual(self.app.hello(stick_hello())["action"], "hold")
+        os.environ["FAKE_FAIL"] = ""
+        self.app.retry("node1")
+        self.drain()
+        self.assertEqual(self.app.hello(stick_hello())["action"], "install")
+
+    def test_disk_change_rebuilds(self):
+        self.install_plan()
+        r = self.app.hello(stick_hello(disk="/dev/disk/by-id/nvme-Other_2"))
+        self.assertEqual(r["action"], "wait")
+        self.drain()
+        r = self.app.hello(stick_hello(disk="/dev/disk/by-id/nvme-Other_2"))
+        self.assertEqual(r["action"], "install")
+        self.assertEqual(self.builds()[-1]["env"]["HOMELAB_DISK"], "/dev/disk/by-id/nvme-Other_2")
+
+    def test_forget(self):
+        self.install_plan()
+        system = Path(self.app.nodes["52:54:00:12:34:56"]["system"]).name[:32]
+        self.app.forget("node1")
+        self.assertEqual(self.app.node_list(), [])
+        self.assertEqual(list((self.tmp / "state" / "roots").iterdir()), [])
+        self.assertNotIn(system, self.app.cache.allowed)
+        with self.assertRaises(KeyError):
+            self.app.forget("node1")
+        # booting the stick again starts over, as a new machine
+        self.assertEqual(self.app.hello(stick_hello())["action"], "wait")
+
+    def test_unknown_follower_registers(self):
+        self.app.hello({"stage": "follower", "mac": "52:54:00:00:00:09", "name": "node7",
+                        "data": {"size": 1, "free": 1}})
+        self.assertEqual(self.app.node_list()[0]["name"], "node7")
+        with self.assertRaises(ValueError):
+            self.app.hello({"stage": "follower", "mac": "52:54:00:00:00:0a", "name": "rm -rf"})
+
+
+class TestImage(Base):
+    def test_build_image(self):
+        self.app.build_image()
+        self.drain()
+        info = self.app.image_info()
+        self.assertEqual(info["state"], "idle", list(self.app.image_log))
+        self.assertTrue(info["image"]["iso"].endswith("/iso/nixos-minimal-test.iso"))
+        self.assertEqual(info["image"]["master"], "192.168.1.11:8080")
+        self.assertEqual(info["stale"], "")
+        self.assertEqual([b["attrs"] for b in self.builds()], [["installer"], ["follower"]])
+        self.assertTrue(all(not b["override"] for b in self.builds()))
+        # the box moved to another address: the stick would look in the wrong place
+        moved = self.make_app(master="192.168.1.50:8080")
+        self.assertIn("192.168.1.50", moved.image_info()["stale"])
+
+    def test_nixpkgs_override(self):
+        app = self.make_app(nixpkgs="flake:nixpkgs")
+        app.build_image()
+        app.builder.jobs.join()
+        self.assertTrue(all(b["override"] for b in self.builds()))
+
+    def test_refused_when_disk_is_full(self):
+        app = self.make_app(min_free=1 << 60)
+        with self.assertRaises(S.Refused) as e:
+            app.build_image()
+        self.assertIn("free", str(e.exception))
+        self.assertEqual(self.builds(), [])
+
+    def test_failure_is_reported(self):
+        os.environ["FAKE_FAIL"] = "installer"
+        self.app.build_image()
+        self.drain()
+        info = self.app.image_info()
+        self.assertEqual(info["state"], "failed")
+        self.assertIn("exit code 1", info["error"])
+
+
+class TestCacheFilter(Base):
+    def test_only_closures_of_roots(self):
+        self.install_plan()
+        c = self.app.cache
+        system = Path(self.app.nodes["52:54:00:12:34:56"]["system"]).name[:32]
+        dep = "s" * 32
+        other = "a" * 32
+        self.assertTrue(c.allowed_request("/nix-cache-info", ""))
+        self.assertTrue(c.allowed_request(f"/{system}.narinfo", ""))
+        self.assertTrue(c.allowed_request(f"/{dep}.narinfo", ""))
+        self.assertFalse(c.allowed_request(f"/{other}.narinfo", ""))
+        self.assertTrue(c.allowed_request("/nar/0jyx.nar", f"hash={system}"))
+        self.assertFalse(c.allowed_request("/nar/0jyx.nar", f"hash={other}"))
+        self.assertFalse(c.allowed_request("/nar/0jyx.nar", ""))
+        self.assertFalse(c.allowed_request(f"/{system}.ls", ""))
+        self.assertFalse(c.allowed_request(f"/log/{system}-x.drv", ""))
+
+
+class TestSticks(unittest.TestCase):
+    def test_usb_disks_only(self):
+        got = U.sticks(json.dumps(LSBLK))
+        self.assertEqual([s["path"] for s in got], ["/dev/sdb", "/dev/sdc"])
+        self.assertEqual(got[0]["model"], "SanDisk Ultra Fit")
+        self.assertEqual(got[0]["mounted"], ["/run/media/x/STICK"])
+        self.assertFalse(got[0]["system"])
+        self.assertTrue(got[1]["system"])  # holds swap
+
+
+class TestHTTP(Base):
+    def setUp(self):
+        super().setUp()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        super().tearDown()
+
+    def call(self, method, path, body=None):
+        req = urllib.request.Request(self.base + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            return e.code, json.loads(raw) if raw else None
+
+    def test_flow(self):
+        code, r = self.call("POST", "/api/hello", stick_hello())
+        self.assertEqual((code, r["action"]), (200, "wait"))
+        self.drain()
+        code, r = self.call("POST", "/api/hello", stick_hello())
+        self.assertEqual(r["action"], "install")
+        code, r = self.call("POST", "/api/nodes/node1/cancel")
+        self.assertEqual(code, 200)
+        code, r = self.call("POST", "/api/progress", {"mac": "52:54:00:12:34:56", "step": "countdown"})
+        self.assertEqual(r, {"cancel": True})
+        code, st = self.call("GET", "/api/status")
+        self.assertEqual(st["nodes"][0]["state"], "cancelled")
+        self.assertEqual(st["master"], "192.168.1.11:8080")
+        code, r = self.call("POST", "/api/nodes/node9/retry")
+        self.assertEqual(code, 404)
+        code, r = self.call("POST", "/api/hello", {"stage": "stick", "mac": "bad"})
+        self.assertEqual(code, 400)
+        code, r = self.call("DELETE", "/api/nodes/node1")
+        self.assertEqual(code, 200)
+
+    def test_cache_refuses_unknown_paths(self):
+        req = urllib.request.Request(self.base + "/cache/" + "a" * 32 + ".narinfo")
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(e.exception.code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

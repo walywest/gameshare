@@ -228,6 +228,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/gc": lambda: S.gc(s, data.get("older_than_days") or None, bool(data.get("all"))),
             "/api/optimise": lambda: S.optimise(s),
             "/api/run": lambda: S.console(s, str(data.get("command", ""))),
+            "/api/usb/write": lambda: S.usb_write(s, str(data.get("device", "")), str(data.get("image", ""))),
         }.get(path)
         if action is None and path.startswith("/api/jobs/"):
             jid, _, verb = path[len("/api/jobs/"):].partition("/")

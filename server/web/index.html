@@ -165,6 +165,21 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <div id="ff-games"></div>
   </section>
 
+  <section id="nodes">
+    <h2>Followers</h2>
+    <div class="meta" id="nd-facts">Checking…</div>
+    <div class="meta" style="margin-top:6px">A follower is another machine on this network that lends its disk to the homelab.
+      A USB stick made here turns one into a follower: boot the machine from it and it installs itself, with everything it
+      needs copied from this server.</div>
+    <div class="msg" id="nd-msg"></div>
+    <h3>The follower stick</h3>
+    <div id="nd-image"></div>
+    <div id="nd-sticks"></div>
+    <pre id="nd-log" hidden></pre>
+    <h3>Machines</h3>
+    <div id="nd-nodes"></div>
+  </section>
+
   <section id="nixos">
     <h2>NixOS</h2>
     <div class="meta" id="nx-facts">Checking…</div>
@@ -1233,6 +1248,153 @@ function putSlice(url, blob, progress) {
 }
 
 // ── polling ──────────────────────────────────────────────────────────────────
+// ── followers ────────────────────────────────────────────────────────────────
+// The nodes service builds the stick's image and follows the machines that boot
+// it. Writing the stick erases a disk, so the NixOS unit does it, as root: it
+// needs the NixOS section unlocked.
+const ND = "/svc/nodes";
+let ndBusy = false, ndLogOpen = false, ndWrite = null, ndLastImage = null;
+const ndOpen = new Set();
+const ndMsg = (t, err) => { $("nd-msg").textContent = t || ""; $("nd-msg").className = "msg" + (err ? " err" : ""); };
+const ndClass = { online: "s-ok", offline: "s-bad", failed: "s-bad", "build-failed": "s-bad", cancelled: "s-muted" };
+const ndSays = { building: "The homelab is building its system.", ready: "Its system is ready; waiting for the stick to ask.",
+  countdown: "Counting down before it erases its disk.", partitioning: "Erasing and partitioning its disk.",
+  copying: "Copying its system from the homelab.", installing: "Installing the bootloader.",
+  rebooting: "Installed; restarting into its new system.", online: "", offline: "Not heard from lately.",
+  failed: "The install failed.", "build-failed": "Building its system failed.", cancelled: "Cancelled. Nothing was erased." };
+const ndInstalling = ["building", "ready", "countdown", "partitioning", "copying", "installing", "rebooting"];
+
+async function loadNodes() {
+  let d;
+  try { d = await api("GET", ND + "/api/status"); }
+  catch (e) {
+    $("nd-facts").textContent = "The followers service isn't available: " + e.message;
+    for (const id of ["nd-image", "nd-sticks", "nd-nodes"]) $(id).innerHTML = "";
+    ndBusy = false; return;
+  }
+  const im = d.image, cache = d.cache;
+  $("nd-facts").textContent = `Followers find the homelab at ${d.master} · package cache ${cache.state}` +
+    (cache.state === "running" ? ` (${cache.paths} paths open to followers)` : cache.error ? `: ${cache.error}` : "") +
+    ` · /nix ${bytes(d.free)} free` + (d.building ? ` · building ${d.building}` : "");
+  ndLastImage = im.image || null;
+
+  // the image
+  const lowSpace = d.free < d.minFree;
+  let h = "";
+  if (im.state === "building") {
+    h = `<div class="card"><div class="card-head"><span class="name">Building the stick's image</span>
+      <span class="badge s-warn">building</span></div>
+      <div class="facts">Started ${ago(im.started * 1000)} ago. The first time it fetches what a follower is made of (a few GB); later builds take minutes.</div></div>`;
+  } else {
+    const img = im.image;
+    h = `<div class="card"><div class="card-head"><span class="name">${img ? esc(img.name) : "No image yet"}</span>
+      ${img ? `<span class="badge ${im.stale ? "s-bad" : "s-ok"}">${im.stale ? "out of date" : "ready"}</span>` : ""}
+      <button class="small${img ? "" : " primary"}" id="nd-build" ${lowSpace ? "disabled" : ""}>${img ? "Rebuild" : "Build the image"}</button>
+      <button class="small" id="nd-logbtn">${ndLogOpen ? "Hide the log" : "Show the log"}</button></div>
+      <div class="facts">${img ? `${bytes(img.size)} · built ${ago(img.built * 1000)} ago · looks for the homelab at ${esc(img.master)}`
+        : "About 1.5 GB in /nix/store, plus the packages followers are made of (most of them shared with this server)."}</div>
+      ${im.stale ? `<div class="msg err">Rebuild it before writing a stick: ${esc(im.stale)}.</div>` : ""}
+      ${im.state === "failed" ? `<div class="msg err">The last build failed: ${esc(im.error)}</div>` : ""}
+      ${lowSpace ? `<div class="msg err">Only ${bytes(d.free)} free in /nix/store; building needs ${bytes(d.minFree)}.</div>` : ""}</div>`;
+  }
+  $("nd-image").innerHTML = h;
+  if (ndLogOpen || im.state === "building") {
+    try {
+      const l = await api("GET", ND + "/api/image/log");
+      const el = $("nd-log"), atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+      el.hidden = false; el.textContent = l.lines.join("\n") || "(nothing yet)";
+      if (atEnd) el.scrollTop = el.scrollHeight;
+    } catch {}
+  } else $("nd-log").hidden = true;
+
+  // sticks in this server, and the write in progress
+  if (ndWrite) {
+    try {
+      const v = await nxApi("GET", `/api/jobs/${ndWrite.id}?offset=0`);
+      ndWrite.state = v.state;
+      ndWrite.line = (v.log.trim().split("\n").pop() || "").slice(0, 200);
+    } catch (e) { ndWrite.state = "unknown"; ndWrite.line = e.message; }
+  }
+  let s = "";
+  if (ndWrite) {
+    const done = ndWrite.state === "done", running = ndWrite.state === "running";
+    s += `<div class="card"><div class="card-head"><span class="name">${esc(ndWrite.title)}</span>
+      <span class="badge ${done ? "s-ok" : running ? "s-warn" : "s-bad"}">${running ? "writing" : esc(ndWrite.state)}</span>
+      ${running ? "" : `<button class="small" id="nd-writedone">Dismiss</button>`}</div>
+      <div class="facts">${esc(ndWrite.line)}</div>
+      ${done ? `<div class="msg">The stick is ready. Take it out, plug it into the new machine and boot from it (the boot menu key is
+        often F12, F11, F9 or Esc). Connect the machine to this network by cable. It finds the homelab, shows which disk it
+        will erase and counts down ${d.countdown || 60} s, then installs itself. Follow it under Machines.</div>` : ""}</div>`;
+  }
+  if (im.image && !im.stale && im.state !== "building") {
+    if (!d.sticks.length) s += `<div class="empty" style="margin-top:10px">${d.sticksError ? esc(d.sticksError)
+      : "Plug a USB stick (2 GB or more) into this server to write the installer to it. Everything on it is erased."}</div>`;
+    else s += `<table class="list"><tr><th>USB stick in this server</th><th class="num">Size</th><th></th></tr>${d.sticks.map(k => `<tr>
+      <td class="name">${esc(k.model)} <span class="meta">${esc(k.path)}</span>${k.mounted.length ? `<div class="facts">mounted at ${esc(k.mounted.join(", "))}: eject it first</div>` : ""}</td>
+      <td class="num">${bytes(k.size)}</td>
+      <td class="act"><button class="small danger" data-ndwrite="${esc(k.path)}" data-ndname="${esc(k.model + ", " + bytes(k.size))}"
+        ${k.system || k.mounted.length || (ndWrite && ndWrite.state === "running") ? "disabled" : ""}>Erase and write</button></td></tr>`).join("")}</table>`;
+  }
+  $("nd-sticks").innerHTML = s;
+
+  // machines
+  $("nd-nodes").innerHTML = d.nodes.length ? d.nodes.map(n => {
+    const facts = [n.ip, n.mac, n.cpu, n.ram ? bytes(n.ram) + " RAM" : "",
+      n.disk && n.disk.path ? `disk ${[n.disk.model, bytes(n.disk.size)].filter(Boolean).join(" ")} (${n.disk.path})` : "",
+      n.lastSeen ? `heard from ${ago(n.lastSeen * 1000)} ago` : ""].filter(Boolean);
+    const said = n.state === "countdown" || n.state === "copying" ? (n.step || ndSays[n.state]) : ndSays[n.state] || "";
+    const pct = n.state === "copying" && n.total ? Math.min(100, 100 * n.done / n.total) : 0;
+    const data = n.data && n.data.size ? n.data : null;
+    return `<div class="card"><div class="card-head"><span class="name">${esc(n.name)}</span>
+      <span class="badge ${ndClass[n.state] || "s-warn"}">${esc(n.state)}</span>
+      ${["building", "ready", "countdown"].includes(n.state) ? `<button class="small" data-ndcancel="${esc(n.name)}">Cancel install</button>` : ""}
+      ${["cancelled", "failed", "build-failed"].includes(n.state) && !n.installed ? `<button class="small" data-ndretry="${esc(n.name)}">Retry</button>` : ""}
+      ${["partitioning", "copying", "installing"].includes(n.state) ? "" : `<button class="small danger" data-ndforget="${esc(n.name)}">Forget</button>`}</div>
+      <div class="facts">${esc(facts.join(" · "))}</div>
+      ${said ? `<div class="msg">${esc(said)}</div>` : ""}
+      ${pct ? `<div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div><div class="facts">${bytes(n.done)} of ${bytes(n.total)}</div>` : ""}
+      ${data ? `<div class="facts">Data disk: ${bytes(data.free)} free of ${bytes(data.size)}</div>
+        <div class="minibar"><div style="width:${(100 * (data.size - data.free) / data.size).toFixed(1)}%"></div></div>` : ""}
+      ${n.error && n.state !== "online" ? `<div class="msg err">${esc(n.error)}</div>` : ""}
+      ${(n.log || []).length ? `<details data-ndlog="${esc(n.name)}" ${ndOpen.has(n.name) ? "open" : ""}><summary>Log</summary><pre>${esc(n.log.join("\n"))}</pre></details>` : ""}
+    </div>`;
+  }).join("") : `<div class="empty">No machines yet. Boot one from the stick: it shows up here while it installs.</div>`;
+
+  ndBusy = im.state === "building" || (ndWrite && ndWrite.state === "running") ||
+    d.nodes.some(n => ndInstalling.includes(n.state));
+}
+
+$("nodes").addEventListener("click", async e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  const act = async (fn, ok) => { b.disabled = true; try { await fn(); ndMsg(ok || ""); } catch (err) { ndMsg(err.message, true); } loadNodes(); };
+  if (b.id === "nd-build") return act(() => api("POST", ND + "/api/image/build", {}), "Building the image. It takes a while the first time.");
+  if (b.id === "nd-logbtn") { ndLogOpen = !ndLogOpen; return loadNodes(); }
+  if (b.id === "nd-writedone") { ndWrite = null; return loadNodes(); }
+  if (b.dataset.ndwrite) {
+    if (!nxFacts || !nxFacts.unlocked) {
+      ndMsg("Writing a stick erases a disk, so it needs root: unlock the NixOS section below, then press it again.", true);
+      $("nixos").scrollIntoView({ behavior: "smooth" });
+      return;
+    }
+    if (!ndLastImage || !confirm(`Erase ${b.dataset.ndname} (${b.dataset.ndwrite}) and write the follower installer to it?\n\nEverything on that stick is lost.`)) return;
+    return act(async () => {
+      const j = await nxApi("POST", "/api/usb/write", { device: b.dataset.ndwrite, image: ndLastImage.iso });
+      ndWrite = { id: j.id, title: j.title, state: "running", line: "" };
+    }, "Writing the stick.");
+  }
+  const name = b.dataset.ndcancel || b.dataset.ndretry || b.dataset.ndforget;
+  if (b.dataset.ndcancel) return act(() => api("POST", `${ND}/api/nodes/${name}/cancel`, {}), `Cancelling ${name}'s install.`);
+  if (b.dataset.ndretry) return act(() => api("POST", `${ND}/api/nodes/${name}/retry`, {}), `${name} installs when its stick asks next (within seconds if it's waiting).`);
+  if (b.dataset.ndforget && confirm(`Forget ${name}?\n\nThe homelab stops tracking it. If it's installed it keeps running as it is, ` +
+      "but booting the stick on it again installs it afresh, erasing its disk."))
+    return act(() => api("DELETE", `${ND}/api/nodes/${name}`), `Forgot ${name}.`);
+});
+$("nd-nodes").addEventListener("toggle", e => {
+  const d = e.target.closest("details[data-ndlog]");
+  if (d) d.open ? ndOpen.add(d.dataset.ndlog) : ndOpen.delete(d.dataset.ndlog);
+}, true);
+
 // ── NixOS ────────────────────────────────────────────────────────────────────
 // The unit gates itself: a session token from the root password, kept for
 // this tab only. The password itself goes to the unit once and isn't kept here.
@@ -1455,9 +1617,9 @@ window.addEventListener("beforeunload", e => { if (nxDirty()) { e.preventDefault
 
 async function loop() {
   // Storage first: the FitFast cards and the Files toolbar offer actions from it.
-  await Promise.all([loadServices(), loadTransfers(), loadNixos(),
+  await Promise.all([loadServices(), loadTransfers(), loadNixos().then(loadNodes),
     loadStorage().then(() => Promise.all([loadFiles(), loadFitFast()]))]);
-  setTimeout(loop, ffBusy || openLogs.size || trActive || uploading || nxBusy ? 1000 : 5000);
+  setTimeout(loop, ffBusy || openLogs.size || trActive || uploading || nxBusy || ndBusy ? 1000 : 5000);
 }
 loop();
 </script>

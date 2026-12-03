@@ -659,3 +659,72 @@ def console(root: Root, command: str) -> dict:
     if not command:
         raise ActionError("no command")
     return JOBS.start(root, "run", command[:120], command)
+
+
+# ── writing a USB stick (the follower installer, from the nodes service) ─────
+
+STORE = _path("NIXOS_ADMIN_STORE", "/nix/store")
+USB_DEV = re.compile(r"^/dev/sd[a-z]{1,3}$")
+
+
+def _disk(device: str) -> dict:
+    """What lsblk says about a disk, read as the homelab user (no root needed)."""
+    try:
+        out = subprocess.run(["lsblk", "-J", "-b", "-o", "PATH,TYPE,TRAN,SIZE,VENDOR,MODEL,MOUNTPOINT", device],
+                             capture_output=True, text=True, timeout=20, check=True).stdout
+        devs = json.loads(out)["blockdevices"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        raise ActionError(f"can't find {device}: {e}") from None
+    if not devs:
+        raise ActionError(f"can't find {device}")
+    d, mounts, todo = devs[0], [], list(devs)
+    while todo:
+        x = todo.pop()
+        if x.get("mountpoint"):
+            mounts.append(x["mountpoint"])
+        todo += x.get("children") or []
+    model = " ".join(s.strip() for s in (d.get("vendor"), d.get("model")) if s and s.strip())
+    return {"type": d.get("type"), "tran": d.get("tran"), "size": int(d.get("size") or 0),
+            "model": model or "USB disk", "mounts": sorted(mounts)}
+
+
+def usb_write_command(device: str, image: str) -> str:
+    """The root job. It checks again what usb_write checked, at the moment it
+    writes: device names change when sticks come and go."""
+    return "\n".join([
+        f"dev={q(device)} img={q(image)}",
+        "set -e",
+        'if [ "$(lsblk -dnro TYPE,TRAN "$dev")" != "disk usb" ]; then echo "$dev is not a whole USB disk: not writing"; exit 1; fi',
+        'if lsblk -nro MOUNTPOINT "$dev" | grep -q .; then echo "$dev has something mounted: not writing"; exit 1; fi',
+        f'case "$(readlink -f "$img")" in {q(STORE)}/*.iso) ;; *) echo "$img is not an image in the Nix store: not writing"; exit 1;; esac',
+        'echo "Writing $img to $dev..."',
+        'dd if="$img" of="$dev" bs=4M oflag=direct conv=fsync & pid=$!',
+        "while kill -0 $pid 2>/dev/null; do sleep 5; kill -USR1 $pid 2>/dev/null || true; done",
+        "wait $pid",
+        "sync",
+        'echo "Done: the stick is ready. Take it out and boot the new machine from it."',
+    ])
+
+
+def usb_write(root: Root, device: str, image: str) -> dict:
+    """Write an installer image to a USB stick, erasing it. Only a whole USB disk
+    with nothing mounted, and only an .iso in the Nix store (which nothing can
+    change), so root never writes what the homelab user could still edit."""
+    device = (device or "").strip()
+    if not USB_DEV.match(device):
+        raise ActionError("pick a USB stick (/dev/sdX)")
+    img = Path(os.path.realpath(image or "/"))
+    if STORE not in img.parents or img.suffix != ".iso" or not img.is_file():
+        raise ActionError("the image must be an .iso in the Nix store: build it first")
+    d = _disk(device)
+    if d["type"] != "disk" or d["tran"] != "usb":
+        raise ActionError(f"{device} is not a whole USB disk")
+    if d["mounts"]:
+        raise ActionError(f"{device} has {', '.join(d['mounts'])} mounted: unmount or eject it first")
+    if d["size"] and img.stat().st_size > d["size"]:
+        raise ActionError(f"the image ({img.stat().st_size >> 20} MB) doesn't fit on {device} ({d['size'] >> 20} MB)")
+    busy = next((j for j in JOBS.list() if j["kind"] == "usb-write" and j["state"] == "running"), None)
+    if busy:
+        raise ActionError(f"busy with {busy['title']}; wait until it's done")
+    title = f"write {img.name} to {device} ({d['model']}, {d['size'] / 1e9:.1f} GB)"
+    return JOBS.start(root, "usb-write", title, usb_write_command(device, str(img)))
