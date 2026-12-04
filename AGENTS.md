@@ -46,6 +46,9 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   mission.nix      mission mode (HOMELAB_MISSION=1): the follower runs the homelab (page + FitFast) while the master is out of sight
   mission/pack.sh  on the master: packs the deployed server, FitFast, its venv and browser into a bundle the cache serves
   mission/watch.sh on the follower, every 30 s: undock/dock, and the downloads the page sends it (tests/test_mission_watch.py)
+  tools/rarview.py  a stored RAR4 set's files as read-only files (FUSE on /dev/fuse, stdlib): no extracting (tests/)
+  tools/serve-installer.sh  a temporary read-only SMB share of such a view, to one machine only
+  tools/install-helper.ps1  on the owner's PC, elevated: runs the installer from the share, at the priority in control.txt
   disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
   common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
 modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
@@ -199,6 +202,24 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
   - Packs only what's deployed: after a FitFast change, pack again and `mission install` on the follower.
 - **Desktop and mission builds are by hand for now.** The nodes service doesn't pass `HOMELAB_DESKTOP` or `HOMELAB_MISSION`, so Rebuild or Retry for node1 on the page would build it without them. node1's own builds ran on the master with `--option substituters ""` (nothing from the internet), then a switch job on node1 that copies from the cache only and rolls back if the network is gone afterwards.
 - **Never boot a real machine off the stick as a test,** and never write a real stick, unless the owner is there for it. Rehearse in QEMU (Testing).
+- **Since 2026-12-04, node1 is built with the master allowed to substitute.** The master's 05:00 upgrade plus its GC can remove the build toolchain of the nixpkgs node1 is pinned to, and an offline build then wants to bootstrap stdenv from source. Dry-run first: it should be a few MiB of fetches on the master. node1 itself still copies only from the master's cache.
+
+## Installing a game on the owner's PC from a follower (`nodes/tools/`, 2026-12-04)
+FitGirl releases come as *stored* RAR volumes around `setup.exe` + `fg-*.bin`. The owner's rules: don't extract anything onto the PC, never delete RAR volumes, and let the PC's CPU do the install at a priority it can change while they play. How GTA VI went (148 GB of RARs on node1 → 209 GB installed on `C:\Games`):
+1. **The view:** `rarview.py mount <part01.rar> /srv/share/.views/<name>`, as the transient root unit `homelab-rarview`, run with the mission bundle's Python. It does a header CRC check on every volume and refuses compressed or encrypted entries.
+2. **Gate:**
+   - `cmp` against `unar -o - -i` for a few files;
+   - `md5sum` of every bin through the view against `MD5/fitgirl-bins.md5`.
+   - It reads at about 500 MB/s on node1.
+3. **Share:** `serve-installer.sh start <view> <share> <pc ip> <password file>`:
+   - smbd (`samba-4.25.1`, rooted as `roots/tools-samba`) runs from `/run`, with a runtime iptables rule for TCP 445 from that IP only;
+   - **`acl allow execute always = yes`** is required: otherwise Windows gets "Access is denied" starting `setup.exe` from the `r--r--r--` view.
+   - The PC's login is saved with `cmdkey /add:<ip>`.
+4. **Install:**
+   - Copy `install-helper.ps1` to `%LOCALAPPDATA%\homelab-install\` and start it with `Start-Process -Verb RunAs` (the owner clicks Yes on UAC).
+   - It starts `setup.exe /SP- /SILENT /DIR=...` with `UseShellExecute=false` (no zone prompt).
+   - Every 5 s it applies `control.txt` (`priority`, `affinity`, `eco`, `io`) to the whole process tree. Its progress is in `status.txt` and `log.txt`.
+5. **Teardown:** `cmdkey /delete:<ip>`, `serve-installer.sh stop <ip>`, `fusermount3 -u` the view.
 
 ## Rules (each was learned the hard way)
 
