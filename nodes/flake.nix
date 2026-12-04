@@ -44,7 +44,7 @@
     host = {nixpkgs.hostPlatform = "x86_64-linux";};
     follower = nixpkgs.lib.nixosSystem {
       specialArgs = args;
-      modules = [host disko.nixosModules.disko ./disk.nix ./common.nix ./follower.nix ./wifi-follower.nix ./desktop.nix ./games.nix ./mission.nix];
+      modules = [host disko.nixosModules.disko ./disk.nix ./common.nix ./follower.nix ./wifi-follower.nix ./desktop.nix ./mission.nix];
     };
     installer = nixpkgs.lib.nixosSystem {
       specialArgs = args;
