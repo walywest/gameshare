@@ -194,14 +194,15 @@ class CheckThenQueue(unittest.TestCase):
         added = {}
 
         class FakeManager:
-            def add(self, page, links, extract, delete, title, names=None, mirrors=None):
-                added.update(page=page, links=links, title=title, names=names, extract=extract, mirrors=mirrors)
+            def add(self, page, links, extract, delete, title, names=None, mirrors=None, reverse=False):
+                added.update(page=page, links=links, title=title, names=names, extract=extract, mirrors=mirrors,
+                             reverse=reverse)
                 return mock.Mock(id="dl1")
 
         links = ["https://bzzhr.to/aaaaaaaaaa01", "https://bzzhr.to/bbbbbbbbbb02"]
         names = {links[0]: "Some.Game-SteamRIP.com.part1.rar", links[1]: "Some.Game-SteamRIP.com.part2.rar"}
         job = W.Job(" ".join(links))
-        job.autostart = {"extract": True, "delete_archives": False}
+        job.autostart = {"extract": True, "delete_archives": False, "reverse": True}
         with mock.patch.object(W, "fast_resolve", side_effect=lambda u: ("https://ts/" + u[-4:], names[u])), \
                 mock.patch.object(W, "probe", return_value=(123, None)), \
                 mock.patch.object(W, "MANAGER", FakeManager()), \
@@ -213,6 +214,7 @@ class CheckThenQueue(unittest.TestCase):
         self.assertEqual([it["host"] for it in d["items"]], ["BuzzHeavier", "BuzzHeavier"])
         self.assertEqual(d["title"], "Some.Game-SteamRIP.com")
         self.assertEqual(d["queued"], "dl1")
+        self.assertTrue(added["reverse"])
         self.assertEqual(added["links"], links)
         self.assertEqual(added["names"], names)
         self.assertEqual(added["title"], "Some.Game-SteamRIP.com")

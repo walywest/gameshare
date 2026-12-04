@@ -209,6 +209,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
       <button id="ff-download">Download now</button>
       <label><input type="checkbox" id="ff-extract" checked> Extract when done</label>
       <label><input type="checkbox" id="ff-delete"> Delete archives after</label>
+      <label title="Downloads the parts from the last one back: for splitting a package with a follower that starts from the first"><input type="checkbox" id="ff-reverse"> From the last file</label>
       <label id="ff-where-wrap" hidden title="A follower downloads onto its own disk, and carries on if it leaves home">Download on
         <select id="ff-where"><option value="">this server</option></select></label>
     </div>
@@ -480,6 +481,7 @@ async function loadFitFast() {
     if (c.error) facts.push(c.error + " retrying");
     if (c.failed) facts.push(c.failed + " failed");
     if (g.folder) facts.push("→ " + g.folder);
+    if (g.reverse) facts.push("from the last file");
     const canPause = ["queued", "scraping", "downloading"].includes(g.state);
     const arch = ["done", "failed"].includes(g.state) && g.folder ? archLabel(g.folder) : null;
     // Extracted files: what's beside the archives, or the whole folder once they're gone.
@@ -537,7 +539,7 @@ $("ff-limit-set").addEventListener("click", async () => {
 // package (the folder it lands in), then queue it. "Download now" skips the
 // review; links that only get a name once resolved are still checked first.
 let grab = null;   // { id, auto, unpicked: Set of sources, nameTouched, timer, job }
-const ffOpts = () => ({ extract: $("ff-extract").checked, delete_archives: $("ff-delete").checked });
+const ffOpts = () => ({ extract: $("ff-extract").checked, delete_archives: $("ff-delete").checked, reverse: $("ff-reverse").checked });
 const jobActive = j => ["queued", "scraping", "resolving"].includes(j.phase);
 const itemState = it => it.status === "done" ? ["online", "s-ok"]
   : it.status === "error" ? [/not found|removed/i.test(it.error || "") ? "offline" : "failed", "s-bad"]
@@ -734,6 +736,7 @@ function renderNodeDownloads() {
       if (c.error) facts.push(c.error + " retrying");
       if (c.failed) facts.push(c.failed + " failed");
       if (g.folder) facts.push(`→ ${n.name}: /srv/share/${g.folder}`);
+      if (g.reverse) facts.push("from the last file");
       const asked = pending(g.id), btn = (act, label) => `<button class="small" data-ndact="${act}" data-node="${esc(n.name)}" data-id="${esc(g.id)}" ${asked.length ? "disabled" : ""}>${label}</button>`;
       return `<div class="card"><div class="card-head">
           <span class="name">${esc(g.title || "Untitled")}</span>

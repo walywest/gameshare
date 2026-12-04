@@ -365,7 +365,8 @@ def _autostart(job: Job) -> None:
         game = MANAGER.add(None, [it.source for it in items], bool(opts.get("extract", True)),
                            bool(opts.get("delete_archives", False)), title,
                            names={it.source: it.filename for it in items},
-                           mirrors={it.source: it.mirrors for it in items if it.mirrors})
+                           mirrors={it.source: it.mirrors for it in items if it.mirrors},
+                           reverse=bool(opts.get("reverse", False)))
     except ValueError as e:
         with job.lock:
             job.error = str(e)
@@ -637,6 +638,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/downloads":
             extract = _flag(data, "extract", True)
             delete = _flag(data, "delete_archives", False)
+            reverse = _flag(data, "reverse", False)   # from the last part back
             title, names, mirrors = None, None, None
             if data.get("job"):
                 job = JOBS.get(str(data["job"]))
@@ -666,14 +668,15 @@ class Handler(BaseHTTPRequestHandler):
                     # links): check them first, then queue. The package is named
                     # from them, which is the folder it lands in.
                     job = Job(text)
-                    job.autostart = {"extract": extract, "delete_archives": delete}
+                    job.autostart = {"extract": extract, "delete_archives": delete, "reverse": reverse}
                     try:
                         self._start_job(job)
                     except BusyError as e:
                         return self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(e)})
                     return self._json(HTTPStatus.ACCEPTED, {"job": job.id})
             try:
-                game = MANAGER.add(page, links, extract, delete, title, names=names, mirrors=mirrors)
+                game = MANAGER.add(page, links, extract, delete, title, names=names, mirrors=mirrors,
+                                   reverse=reverse)
             except ValueError as e:
                 return self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(e)})
             get_logger().info("web: download %s queued by %s", game.id, self.client_address[0])

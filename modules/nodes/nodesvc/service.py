@@ -445,7 +445,8 @@ class App:
             links = sum(1 for w in text.split() if "://" in w)
             item = self._inbox_add(n, {"kind": "download", "text": text, "label": first[:120], "links": links,
                                        "extract": body.get("extract") is not False,
-                                       "delete_archives": body.get("delete_archives") is True})
+                                       "delete_archives": body.get("delete_archives") is True,
+                                       "reverse": body.get("reverse") is True})
             self._log(n, f"download sent: {item['label']}")
             self._save()
             return {"id": item["id"]}
@@ -475,6 +476,7 @@ class App:
                 "completed": _int(g.get("completed")), "total": _int(g.get("total")), "speed": _int(g.get("speed")),
                 "folder": _text(g.get("folder"), 300), "message": _text(g.get("message"), 300),
                 "error": _text(g.get("error"), 300), "parts": _int(g.get("parts")),
+                "reverse": g.get("reverse") is True,
                 "counts": {k: _int(c.get(k)) for k in ("done", "error", "failed")}}
 
     def mission_report(self, name: str, body: dict) -> dict:

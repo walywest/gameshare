@@ -96,6 +96,21 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(FakeResolver.calls, 2)
         m2.shutdown()
 
+    def test_reverse_starts_from_the_last_part(self):
+        links = [f"https://fuckingfast.co/r{i}#Game_Name--fitgirl-repacks.site--.part0{i}.rar" for i in (1, 2, 3, 4)]
+        m = M.Manager(self.root)
+        m.start()
+        g = m.add(None, links, extract=False, reverse=True)
+        self.assertTrue(wait(lambda: m.get(g.id).state == "done"), m.snapshot())
+        self.assertEqual(FakeResolver.tried, links[::-1])
+        self.assertTrue(m.get(g.id).view()["reverse"])
+        m.shutdown()
+        # The order survives a restart.
+        self.assertTrue(json.loads((self.root / ".fitfast" / "queue.json").read_text())["games"][0]["reverse"])
+        m2 = M.Manager(self.root)
+        m2.load()
+        self.assertTrue(m2.get(g.id).reverse)
+
     def test_interrupted_game_resumes_without_redownloading(self):
         m = M.Manager(self.root)
         g = m.add(None, LINKS, extract=False)

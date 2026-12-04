@@ -117,7 +117,8 @@ class Part:
 
 
 class Game:
-    def __init__(self, page: str | None, links: list[str], extract: bool, delete_archives: bool) -> None:
+    def __init__(self, page: str | None, links: list[str], extract: bool, delete_archives: bool,
+                 reverse: bool = False) -> None:
         self.id = secrets.token_urlsafe(9)
         self.page = page                 # FitGirl page still to scrape, if any
         self.title: str | None = None
@@ -129,6 +130,9 @@ class Game:
         self.message = ""
         self.extract = extract
         self.delete_archives = delete_archives
+        # Parts from the last one back: for a package split between two machines,
+        # one downloading from the start and this one from the end.
+        self.reverse = reverse
         self.created = time.time()
         self.finished: float | None = None
         self.started = False             # parts handed to the resolver this run
@@ -141,12 +145,13 @@ class Game:
         return {"id": self.id, "page": self.page, "title": self.title, "folder": self.folder,
                 "parts": [p.saved() for p in self.parts], "state": state, "error": self.error,
                 "message": self.message, "extract": self.extract,
-                "delete_archives": self.delete_archives, "created": self.created,
-                "finished": self.finished}
+                "delete_archives": self.delete_archives, "reverse": self.reverse,
+                "created": self.created, "finished": self.finished}
 
     @classmethod
     def load(cls, d: dict) -> "Game":
-        g = cls(d.get("page"), [], bool(d.get("extract", True)), bool(d.get("delete_archives", False)))
+        g = cls(d.get("page"), [], bool(d.get("extract", True)), bool(d.get("delete_archives", False)),
+                bool(d.get("reverse", False)))
         g.id = str(d["id"])
         g.title = d.get("title")
         g.folder = str(d.get("folder") or "")
@@ -168,7 +173,7 @@ class Game:
             speed += p.speed if p.state == "downloading" else 0
         return {"id": self.id, "title": self.title or self.page or "", "folder": self.path(),
                 "state": self.state, "error": self.error, "message": self.message,
-                "extract": self.extract, "delete_archives": self.delete_archives,
+                "extract": self.extract, "delete_archives": self.delete_archives, "reverse": self.reverse,
                 "created": self.created, "finished": self.finished, "counts": counts,
                 "total": total, "completed": completed, "speed": speed,
                 "parts": [p.view() for p in self.parts]}
@@ -239,11 +244,12 @@ class Manager:
     def add(self, page: str | None, links: list[str], extract: bool = True,
             delete_archives: bool = False, title: str | None = None,
             names: dict[str, str] | None = None,
-            mirrors: dict[str, list[str]] | None = None) -> Game:
+            mirrors: dict[str, list[str]] | None = None, reverse: bool = False) -> Game:
         """Queue a package. ``names`` maps links to filenames a link check
         found, for hosts whose links don't carry them (FitGirl's do).
-        ``mirrors`` maps links to copies on other hosts, their fallbacks."""
-        g = Game(page, links, extract, delete_archives)
+        ``mirrors`` maps links to copies on other hosts, their fallbacks.
+        ``reverse`` downloads the parts from the last one back."""
+        g = Game(page, links, extract, delete_archives, reverse)
         for p in g.parts:
             if names and names.get(p.source):
                 p.filename = sanitize_filename(names[p.source])
@@ -526,9 +532,11 @@ class Manager:
             if g.state != "queued":       # paused or removed meanwhile
                 return
             g.state, g.started = "downloading", True
-            g.message = f"Downloading {len(pending)} part(s) into {g.path()}" if pending else ""
+            g.message = (f"Downloading {len(pending)} part(s) into {g.path()}"
+                         + (", from the last one back" if g.reverse else "")) if pending else ""
             self._changed()
-            for p in pending:
+            # aria2 takes them in the order they're handed over, a few at a time.
+            for p in (reversed(pending) if g.reverse else pending):
                 self.resolve_q.put((g.id, p))
         self.log.info("fitfast: game %s: %d to download, %d already whole",
                       g.id, len(pending), len(g.parts) - len(pending))

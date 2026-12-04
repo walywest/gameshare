@@ -56,7 +56,7 @@ report() {
     --slurpfile d "$snap" --slurpfile taken "$STATE/taken.json" --slurpfile failed "$STATE/failed.json" \
     '{commit: $commit, running: $running, speed: ($d[0].speed // 0), taken: $taken[0], failed: $failed[0],
       downloads: [$d[0].games[]? | {id, title, state, completed, total, speed, folder, message, error, counts,
-                                    parts: (.parts | length)}]}' |
+                                    reverse, parts: (.parts | length)}]}' |
     curl -fsS -m 15 -H 'Content-Type: application/json' --data-binary @- \
       "http://$MASTER/svc/nodes/api/nodes/$NAME/mission"
 }
@@ -69,7 +69,7 @@ apply() {
   kind=$(jq -r .kind <<< "$it")
   label=$(jq -r '.label // .game // ""' <<< "$it")
   if [ "$kind" = download ]; then
-    code=$(jq -c '{text, extract, delete_archives}' <<< "$it" |
+    code=$(jq -c '{text, extract, delete_archives, reverse: (.reverse // false)}' <<< "$it" |
       curl -sS -m 30 -o "$out" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- \
         "$api/downloads") || code=000
   else
