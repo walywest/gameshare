@@ -15,6 +15,9 @@ server proxies it at /svc/nodes/.
   DELETE /api/nodes/<name>/inbox/<id>  take back what it hasn't picked up yet
   POST /api/nodes/<name>/mission    from the follower: its downloads and what it took; answers its inbox
   DELETE /api/nodes/<name>          forget a machine
+  POST /api/copies/<id>/report      from a copy's agent (nodes/tools/copy-agent.py): its progress; answers what the page wants
+  POST /api/copies/<id>/control     {paused, limit}: from the page; the agent picks it up within seconds
+  DELETE /api/copies/<id>           forget a copy that's over, or whose agent is gone
   GET  /cache/...                   the package cache, for what followers are made of
 
 Writing a stick isn't here: it needs root, so the NixOS unit does it
@@ -31,10 +34,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from .service import App, Refused
+from .service import App, NoCopy, Refused
 
 log = logging.getLogger("nodes")
 MAX_BODY = 1 << 20
+COPY = re.compile(r"^/api/copies/([a-z0-9][a-z0-9_-]{0,39})(/report|/control)?$")
 NODE = re.compile(r"^/api/nodes/(node[0-9]{1,3})(/cancel|/retry|/downloads|/actions|/mission|/inbox/[0-9a-f]{8})?$")
 
 
@@ -68,6 +72,8 @@ def make_handler(app: App):
                 self._json(200, fn())
             except Refused as e:
                 self._json(HTTPStatus.CONFLICT, {"error": str(e)})
+            except NoCopy as e:
+                self._json(HTTPStatus.NOT_FOUND, {"error": f"no copy {e}"})
             except KeyError as e:
                 self._json(HTTPStatus.NOT_FOUND, {"error": f"no machine {e}"})
             except ValueError as e:
@@ -107,6 +113,11 @@ def make_handler(app: App):
                 return self._run(lambda: (app.build_image(), {"ok": True})[1])
             if path == "/api/wifi":
                 return self._run(lambda: app.set_wifi(self._body()))
+            c = COPY.match(path)
+            if c and c.group(2) == "/report":
+                return self._run(lambda: app.copy_report(c.group(1), self._body()))
+            if c and c.group(2) == "/control":
+                return self._run(lambda: app.copy_control(c.group(1), self._body()))
             m = NODE.match(path)
             if m and m.group(2) == "/cancel":
                 return self._run(lambda: (app.cancel(m.group(1)), {"ok": True})[1])
@@ -121,6 +132,9 @@ def make_handler(app: App):
             self._json(404, {"error": "not found"})
 
         def do_DELETE(self):  # noqa: N802
+            c = COPY.match(urlsplit(self.path).path)
+            if c and not c.group(2):
+                return self._run(lambda: (app.copy_forget(c.group(1)), {"ok": True})[1])
             m = NODE.match(urlsplit(self.path).path)
             if m and not m.group(2):
                 return self._run(lambda: (app.forget(m.group(1)), {"ok": True})[1])

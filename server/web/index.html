@@ -167,6 +167,9 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <h2>Transfers</h2>
     <div class="meta">Uploads and downloads moving through the server right now. gs keeps its own queue on the WSL machine; an item shows here once it's moving.</div>
     <div id="fd-jobs"></div>
+    <h3 id="cp-head" hidden>Copies onto followers</h3>
+    <div class="msg" id="cp-msg"></div>
+    <div id="cp-body"></div>
     <div id="tr-body"></div>
   </section>
 
@@ -872,7 +875,10 @@ async function loadTransfers() {
   const now = Date.now(), seen = new Map();
   trActive = d.transfers.length > 0;
   trList = d.transfers;
-  if (!trActive) { $("tr-body").innerHTML = `<div class="empty" style="margin-top:10px">Nothing is transferring right now.</div>`; lastSeen = seen; return; }
+  if (!trActive) {
+    $("tr-body").innerHTML = cpList.some(cpActive) ? "" : `<div class="empty" style="margin-top:10px">Nothing is transferring right now.</div>`;
+    lastSeen = seen; return;
+  }
   let html = "";
   for (const t of d.transfers) {
     const key = t.kind + "|" + t.path + "|" + t.client + "|" + t.since;
@@ -1442,6 +1448,7 @@ async function loadNodes() {
     ndStatus = null;
     $("nd-facts").textContent = "The followers service isn't available: " + e.message;
     for (const id of ["nd-image", "nd-sticks", "nd-nodes"]) $(id).innerHTML = "";
+    renderCopies();
     ndBusy = false; return;
   }
   const im = d.image, cache = d.cache;
@@ -1546,8 +1553,9 @@ async function loadNodes() {
   }).join("") : `<div class="empty">No machines yet. Boot one from the stick: it shows up here while it installs.</div>`;
 
   renderNodeDownloads();
+  renderCopies();
   ndBusy = im.state === "building" || (ndWrite && ndWrite.state === "running") ||
-    d.nodes.some(n => ndInstalling.includes(n.state));
+    d.nodes.some(n => ndInstalling.includes(n.state)) || cpPending;
 }
 
 $("nodes").addEventListener("click", async e => {
@@ -1593,6 +1601,100 @@ $("nodes").addEventListener("click", async e => {
 $("nd-nodes").addEventListener("toggle", e => {
   const d = e.target.closest("details[data-ndlog]");
   if (d) d.open ? ndOpen.add(d.dataset.ndlog) : ndOpen.delete(d.dataset.ndlog);
+}, true);
+
+// ── copies onto followers ────────────────────────────────────────────────────
+// rsync from another machine onto a follower, run there by nodes/tools/copy-agent.py.
+// The agent checks in with the nodes service every 3 s and takes Pause, Resume and
+// the speed limit from the reply, so a change shows within seconds. A new limit
+// restarts rsync, which carries each file on from where it stopped.
+let cpList = [], cpPending = false;
+const cpOpen = new Set();
+const CP_LIMITS = [0, 2, 5, 10, 20, 30, 50, 80];
+const cpSays = { starting: "starting", copying: "copying", paused: "paused", waiting: "retrying", verifying: "checking",
+  done: "done", failed: "failed", stopped: "stopped" };
+const cpClass = { starting: "s-warn", copying: "s-ok", paused: "s-muted", waiting: "s-warn", verifying: "s-warn",
+  done: "s-ok", failed: "s-bad", stopped: "s-bad" };
+const cpMsg = (t, err) => { $("cp-msg").textContent = t || ""; $("cp-msg").className = "msg" + (err ? " err" : ""); };
+const cpLimit = l => l ? `${l} MB/s` : "No limit";
+const cpPct = c => c.total ? 100 * c.done / c.total : 0;
+const cpActive = c => !c.away && !["done", "failed", "stopped"].includes(c.state);
+
+function renderCopies() {
+  cpList = ndStatus ? ndStatus.copies || [] : [];
+  $("cp-head").hidden = !cpList.length;
+  if (!trActive && cpList.some(cpActive)) $("tr-body").innerHTML = "";
+  // Don't redraw under an open speed menu: it would close it.
+  if ($("cp-body").contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
+  cpPending = false;
+  $("cp-body").innerHTML = cpList.map(c => {
+    const over = ["done", "failed"].includes(c.state), away = c.away && !over;
+    const steer = !over && c.state !== "verifying";
+    const w = c.want, a = c.applied || {};
+    const pending = steer && !away && c.state !== "stopped" && (w.paused ? c.state !== "paused"
+      : c.state === "paused" || (c.state === "copying" && a.limit !== w.limit));
+    cpPending = cpPending || pending;
+    const pct = cpPct(c);
+    const facts = [`${bytes(c.done)} of ${bytes(c.total)} (${pct.toFixed(1)}%)`, `${c.filesDone} of ${c.files} files`];
+    if (c.state === "copying" && !away) {
+      facts.push(bytes(c.speed) + "/s");
+      const left = eta(c.total - c.done, c.speed);
+      if (left) facts.push("about " + left + " left");
+    }
+    facts.push(over ? `finished ${ago(c.finished * 1000)} ago` : `agent on ${c.host}, checked in ${ago(c.at * 1000)} ago`);
+    let say = "";
+    if (away) say = `Its agent on ${c.host} hasn't checked in for ${ago(c.at * 1000)}. If ${c.host} is asleep or off, the copy ` +
+      "waits, and carries on from where it was once the agent runs again.";
+    else if (pending) say = w.paused ? "Pausing: the agent picks it up within a few seconds."
+      : c.state === "paused" ? "Resuming: the agent picks it up within a few seconds."
+      : `Switching to ${cpLimit(w.limit).toLowerCase()}: rsync restarts and carries on from where it was.`;
+    else if (c.state === "paused") say = "Paused. What's copied stays; Resume carries on from there.";
+    else if (c.state === "verifying") say = "Copied. Checking every file's MD5 on the follower; big copies take several minutes.";
+    else if (c.state === "stopped") say = `Its agent on ${c.host} was stopped. Running it again carries on from where it was.`;
+    else if (c.state === "done") say = c.verify ? "Copied, and every file matches its MD5." : "Copied.";
+    else if (c.state === "copying" && c.file) say = "Copying " + c.file;
+    const opts = CP_LIMITS.includes(w.limit) ? CP_LIMITS : [...CP_LIMITS, w.limit].sort((x, y) => x - y);
+    return `<div class="card"><div class="card-head"><span class="name">${esc(c.title || c.id)}</span>
+      <span class="badge ${away ? "s-bad" : cpClass[c.state] || "s-warn"}">${away ? "away" : esc(cpSays[c.state] || c.state)}</span>
+      ${steer ? (w.paused ? `<button class="small primary" data-cpresume="${esc(c.id)}">Resume</button>`
+        : `<button class="small" data-cppause="${esc(c.id)}">Pause</button>`) +
+        `<select data-cplimit="${esc(c.id)}" title="Speed limit">${opts.map(l =>
+          `<option value="${l}" ${l === w.limit ? "selected" : ""}>${cpLimit(l)}</option>`).join("")}</select>` : ""}
+      ${over || away || c.state === "stopped" ? `<button class="small danger" data-cpforget="${esc(c.id)}">Forget</button>` : ""}</div>
+      <div class="facts">${esc(c.src)} → ${esc(c.dest)}</div>
+      <div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div>
+      <div class="facts">${esc(facts.join(" · "))}</div>
+      ${say ? `<div class="msg">${esc(say)}</div>` : ""}
+      ${c.error ? `<div class="msg err">${esc(c.error)}</div>` : ""}
+      ${(c.log || []).length ? `<details data-cplog="${esc(c.id)}" ${cpOpen.has(c.id) ? "open" : ""}><summary>Log</summary><pre>${esc(c.log.join("\n"))}</pre></details>` : ""}
+    </div>`;
+  }).join("");
+}
+
+$("cp-body").addEventListener("click", async e => {
+  const b = e.target.closest("button");
+  const id = b && (b.dataset.cppause || b.dataset.cpresume || b.dataset.cpforget);
+  if (!id) return;
+  if (b.dataset.cpforget && !confirm("Forget this copy?\n\nThe page stops showing it. Nothing is deleted anywhere.")) return;
+  b.disabled = true;
+  try {
+    if (b.dataset.cpforget) await api("DELETE", `${ND}/api/copies/${id}`);
+    else await api("POST", `${ND}/api/copies/${id}/control`, { paused: !!b.dataset.cppause });
+    cpMsg("");
+  } catch (err) { cpMsg(err.message, true); }
+  loadNodes();
+});
+$("cp-body").addEventListener("change", async e => {
+  const sel = e.target.closest("select[data-cplimit]");
+  if (!sel) return;
+  sel.blur();
+  try { await api("POST", `${ND}/api/copies/${sel.dataset.cplimit}/control`, { limit: Number(sel.value) }); cpMsg(""); }
+  catch (err) { cpMsg(err.message, true); }
+  loadNodes();
+});
+$("cp-body").addEventListener("toggle", e => {
+  const d = e.target.closest("details[data-cplog]");
+  if (d) d.open ? cpOpen.add(d.dataset.cplog) : cpOpen.delete(d.dataset.cplog);
 }, true);
 
 // ── NixOS ────────────────────────────────────────────────────────────────────
@@ -1853,11 +1955,14 @@ function renderOverview() {
     low ? `<span class="badge s-bad">low</span>` : ""));
   setCount("storage", low ? "low" : "", "bad");
 
-  const moving = trList.length + fdActive();
-  t.push(tile("transfers", "Transfers", moving ? `${moving} moving` : "Idle",
+  const cps = cpList.filter(cpActive);
+  const moving = trList.length + fdActive() + cps.filter(c => c.state !== "paused").length;
+  t.push(tile("transfers", "Transfers", moving ? `${moving} moving` : cps.length ? "Paused" : "Idle",
     trList.length ? esc(trList.slice(0, 2).map(x => (x.kind === "upload" ? "↑ " : "↓ ") + x.path).join(" · "))
+      : cps.length ? esc(cps.slice(0, 2).map(c => `${c.title}: ${Math.floor(cpPct(c))}% · ` +
+        (c.state === "copying" ? bytes(c.speed) + "/s" : cpSays[c.state] || c.state)).join(" · "))
       : fdActive() ? "a folder download into this computer" : "Nothing is moving right now."));
-  setCount("transfers", moving ? String(moving) : "");
+  setCount("transfers", moving ? String(moving) : cps.length ? "‖" : "");
 
   const g = ffGames, busy = g.filter(x => ["downloading", "scraping", "extracting"].includes(x.state)).length;
   const queued = g.filter(x => x.state === "queued").length, failed = g.filter(x => x.state === "failed").length;

@@ -18,6 +18,11 @@ The follower checks in every 30 s (POST /api/nodes/<name>/mission) with its own
 FitFast's queue and the inbox items it has taken; the reply is what's left in
 its inbox. So the homelab never connects to a follower, and a follower that's
 away carries on with its downloads and reports again once it's back.
+
+Copies onto a follower (nodes/tools/copy-agent.py): the same idea for rsync
+from another machine. Its agent reports every few seconds (POST
+/api/copies/<id>/report) and gets back what the page wants: paused or not, and
+the speed limit. State in copies.json.
 """
 from __future__ import annotations
 
@@ -52,12 +57,24 @@ GAME_ID = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
 ITEM_ID = re.compile(r"^[0-9a-f]{8}$")
 ACTIONS = ("pause", "resume", "retry", "remove")
 
+COPY_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+COPIES_MAX = 20
+COPY_AWAY_S = 30            # the agent reports every 3 s
+COPY_SAVE_S = 30            # progress alone is written to disk this often at most
+COPY_STATES = ("starting", "copying", "paused", "waiting", "verifying", "done", "failed", "stopped")
+COPY_ENDED = ("done", "failed")
+LIMIT_MAX = 10_000          # MB/s (MiB, as the page shows them)
+
 STICK_STEPS = ("countdown", "cancelled", "partitioning", "copying", "installing", "rebooting", "failed")
 ERASING = ("partitioning", "copying", "installing")
 
 
 class Refused(Exception):
     """A request that can't be done now; the message says why."""
+
+
+class NoCopy(LookupError):
+    """No copy by that id."""
 
 
 def _text(v, n: int = 300) -> str:
@@ -82,6 +99,8 @@ class App:
         self.lock = threading.RLock()
         self.nodes: dict[str, dict] = U.read_json(self.state / "nodes.json", {})
         self.image: dict = U.read_json(self.state / "image.json", {})
+        self.copies: dict[str, dict] = U.read_json(self.state / "copies.json", {})
+        self._copies_saved = 0.0
         self.image_job = {"state": "idle", "error": "", "started": 0.0, "finished": 0.0}
         self.image_log: collections.deque[str] = collections.deque(maxlen=400)
         self.builder = Builder(self.state, self.flake, nixpkgs)
@@ -505,6 +524,104 @@ class App:
             self._save()
             return {"inbox": n["inbox"]}
 
+    # ── copies onto followers ────────────────────────────────────────────────
+    def _save_copies(self, force: bool = True) -> None:
+        if force or time.time() - self._copies_saved > COPY_SAVE_S:
+            U.write_json(self.state / "copies.json", self.copies)
+            self._copies_saved = time.time()
+
+    @staticmethod
+    def _limit(v) -> float:
+        """A speed limit in MB/s; 0 is none."""
+        try:
+            x = float(v or 0)
+        except (TypeError, ValueError):
+            raise ValueError("the speed limit is a number of MB/s (0 for none)") from None
+        if not 0 <= x <= LIMIT_MAX:
+            raise ValueError(f"the speed limit is between 0 (none) and {LIMIT_MAX} MB/s")
+        return round(x, 1)
+
+    def _copy(self, cid: str) -> dict:
+        if not COPY_ID.match(cid):
+            raise ValueError("bad copy id")
+        c = self.copies.get(cid)
+        if c is None:
+            raise NoCopy(cid)
+        return c
+
+    def copy_report(self, cid: str, body: dict) -> dict:
+        """An agent's check-in: where its copy is. Answers with what the page wants of it.
+        The first report creates the copy, with the agent's own settings (`wish`) as the start."""
+        if not COPY_ID.match(cid):
+            raise ValueError("bad copy id")
+        state = str(body.get("state") or "")
+        if state not in COPY_STATES:
+            raise ValueError(f"bad state {state!r}")
+        ap = body.get("applied") if isinstance(body.get("applied"), dict) else {}
+        applied = {"paused": ap.get("paused") is True,
+                   "limit": self._limit(ap.get("limit")) if ap.get("limit") is not None else None}
+        wish = body.get("wish") if isinstance(body.get("wish"), dict) else {}
+        with self.lock:
+            c = self.copies.get(cid)
+            if c is None:
+                if len(self.copies) >= COPIES_MAX:
+                    raise Refused(f"{COPIES_MAX} copies are tracked already: forget finished ones on the page")
+                c = self.copies[cid] = {"id": cid, "created": time.time(), "finished": 0.0,
+                                        "want": {"paused": wish.get("paused") is True,
+                                                 "limit": self._limit(wish.get("limit"))}}
+            before = (c.get("state"), c.get("error"))
+            c.update({"title": _text(body.get("title"), 200), "src": _text(body.get("src"), 500),
+                      "dest": _text(body.get("dest"), 500), "host": _text(body.get("host"), 100),
+                      "state": state, "done": _int(body.get("done")), "total": _int(body.get("total")),
+                      "files": _int(body.get("files")), "filesDone": _int(body.get("filesDone")),
+                      "speed": _int(body.get("speed")), "file": _text(body.get("file"), 300),
+                      "error": _text(body.get("error"), 1000), "applied": applied,
+                      "verify": body.get("verify") is True,
+                      "log": [_text(x, 300) for x in (body.get("log") or [])[-LOG_LINES:] if isinstance(x, str)],
+                      "at": time.time()})
+            if state in COPY_ENDED and not c.get("finished"):
+                c["finished"] = time.time()
+            elif state not in COPY_ENDED:
+                c["finished"] = 0.0
+            self._save_copies(force=(state, c["error"]) != before)
+            return {"want": c["want"]}
+
+    def copy_control(self, cid: str, body: dict) -> dict:
+        """From the page: pause or resume, or a new speed limit. The agent picks it up when it next reports."""
+        with self.lock:
+            c = self._copy(cid)
+            if c.get("state") in COPY_ENDED:
+                raise Refused("that copy is over")
+            want = dict(c["want"])
+            if "paused" in body:
+                want["paused"] = body["paused"] is True
+            if "limit" in body:
+                want["limit"] = self._limit(body["limit"])
+            c["want"] = want
+            self._save_copies()
+            return self._copy_view(c, time.time())
+
+    def copy_forget(self, cid: str) -> None:
+        with self.lock:
+            c = self._copy(cid)
+            if c.get("state") not in COPY_ENDED + ("stopped",) and time.time() - c.get("at", 0) <= COPY_AWAY_S:
+                raise Refused("its agent is still at it: wait until it's done, or stop the agent")
+            del self.copies[cid]
+            self._save_copies()
+
+    @staticmethod
+    def _copy_view(c: dict, now: float) -> dict:
+        v = {k: c.get(k) for k in ("id", "title", "src", "dest", "host", "state", "done", "total", "files",
+                                   "filesDone", "speed", "file", "error", "applied", "want", "verify", "log",
+                                   "created", "finished", "at")}
+        v["away"] = now - (c.get("at") or 0) > COPY_AWAY_S
+        return v
+
+    def copy_list(self) -> list[dict]:
+        now = time.time()
+        with self.lock:
+            return [self._copy_view(c, now) for c in sorted(self.copies.values(), key=lambda c: -c.get("created", 0))]
+
     def node_list(self) -> list[dict]:
         now = time.time()
         out = []
@@ -530,4 +647,4 @@ class App:
         return {"master": self.master(), "image": self.image_info(), "building": self.builder.busy,
                 "free": U.nix_free(), "minFree": self.min_free, "countdown": self.countdown, "sticks": sticks,
                 "sticksError": sticks_error, "nodes": self.node_list(), "cache": self.cache.info(),
-                "wifi": self.wifi_info()}
+                "wifi": self.wifi_info(), "copies": self.copy_list()}

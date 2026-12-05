@@ -49,6 +49,7 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   tools/rarview.py  a stored RAR4 set's files as read-only files (FUSE on /dev/fuse, stdlib): no extracting (tests/)
   tools/serve-installer.sh  a temporary read-only SMB share of such a view, to one machine only
   tools/install-helper.ps1  on the owner's PC, elevated: runs the installer from the share, at the priority in control.txt
+  tools/copy-agent.py  rsync onto a follower that the page follows and steers (Transfers: pause, resume, speed)
   disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
   common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
 modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
@@ -203,6 +204,17 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
 - **Desktop and mission builds are by hand for now.** The nodes service doesn't pass `HOMELAB_DESKTOP` or `HOMELAB_MISSION`, so Rebuild or Retry for node1 on the page would build it without them. node1's own builds ran on the master with `--option substituters ""` (nothing from the internet), then a switch job on node1 that copies from the cache only and rolls back if the network is gone afterwards.
 - **Never boot a real machine off the stick as a test,** and never write a real stick, unless the owner is there for it. Rehearse in QEMU (Testing).
 - **Since 2026-12-04, node1 is built with the master allowed to substitute.** The master's 05:00 upgrade plus its GC can remove the build toolchain of the nixpkgs node1 is pinned to, and an offline build then wants to bootstrap stdenv from source. Dry-run first: it should be a few MiB of fetches on the master. node1 itself still copies only from the master's cache.
+
+## Copies onto a follower from the page (`nodes/tools/copy-agent.py`, 2026-12-05)
+The owner asked to follow, pause and throttle a big copy (GTA VI's installed folder, 224 GB, from the PC onto node1) from the page.
+- **The agent** runs where the files are (WSL, as a `systemd-run --user` unit so it outlives a session): rsync over ssh at `nice 19`/`ionice -c3`, `--partial --append-verify`.
+- **Check-ins:** every 3 s it posts its state to `/svc/nodes/api/copies/<id>/report`, and the reply is the page's wish (`paused`, `limit` in MB/s, 1 MB = 1024 KiB as the page shows them). The master never connects to the agent, as with missions.
+  - **A new limit restarts rsync,** because it can't change `--bwlimit` live. Append implies inplace, so what's copied is always in the file itself; the restart re-reads the current file's copied part on both sides for the end check, which costs no network.
+  - **Progress is read from the destination's file sizes** (one `find -printf` over ssh, multiplexed with ControlMaster), so it stays right across restarts.
+- **Verify:** with `--verify <md5 list>` it `md5sum -c`s the listed files on the destination once the copy is through, and reports done or failed.
+- **Without the homelab** the copy carries on as last told. Stopping the agent keeps what's copied; running it again carries on.
+- **State:** `copies.json` in the nodes service; the page draws it under Transfers and in the Overview tile.
+- **Tests:** `nodes/tools/tests/test_copy_agent.py` runs the real agent and rsync (local folders) against a real nodes service. The page was driven in headless Chrome over CDP: Pause, a speed, Resume, done, Forget.
 
 ## Installing a game on the owner's PC from a follower (`nodes/tools/`, 2026-12-04)
 FitGirl releases come as *stored* RAR volumes around `setup.exe` + `fg-*.bin`. The owner's rules: don't extract anything onto the PC, never delete RAR volumes, and let the PC's CPU do the install at a priority it can change while they play. How GTA VI went (148 GB of RARs on node1 → 209 GB installed on `C:\Games`):

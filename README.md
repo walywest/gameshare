@@ -86,6 +86,14 @@ The server serves a page at `http://<server>:8080/` that brings everything toget
 
 - **Storage**: free and total space on the shared folder's disk, what the share uses, its largest folders, unfinished uploads kept for resuming, and the folders still holding `.rar` archives (`GET /api/storage`).
 - **Transfers**: every upload and download moving through the server right now, with progress, speed, ETA and the client's address (`GET /api/transfers`). gs's queue lives on the WSL machine, so items waiting there show up once they start.
+  - **Copies onto followers** show here too, with Pause/Resume and a speed limit. Start one with `nodes/tools/copy-agent.py` on the machine that has the files, for example:
+
+    ```sh
+    systemd-run --user --unit=copy-mygame python3 nodes/tools/copy-agent.py --id mygame --title "My game onto node1" \
+      --limit 20 --verify list.md5 "/mnt/c/Games/My Game/" "node1:/srv/share/Games/My Game/"
+    ```
+
+    The page's changes reach it within a few seconds.
 - **Files**: browse the share, download files or whole folders, delete, and upload files or folders (with the buttons, or by dropping them on the box). The address bar keeps the folder (`/#/files/Game/sub`; old `/#/Game/sub` links still work).
   - Browser uploads use the same resumable protocol as gs, so uploading a file again after a drop carries on where it stopped. Names starting with a dot are skipped.
   - **A folder downloads as itself**, file by file, into a folder you pick on this computer (Chrome or Edge). It lands as `<picked folder>/<folder name>`; pick a folder of that name to finish an earlier download into it. The job shows under Transfers and survives:

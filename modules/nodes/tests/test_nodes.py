@@ -606,5 +606,84 @@ class TestFollowerDownloads(Base):
         self.assertEqual(call("DELETE", "/api/nodes/node1/inbox/zz")[0], 404)
 
 
+class TestCopies(Base):
+    """Copies onto a follower: the agent (nodes/tools/copy-agent.py) reports, the page steers."""
+    def report(self, cid="gta6", **kw):
+        body = {"title": "GTA VI onto node1", "src": "/mnt/c/Games/GTA/", "dest": "node1:/srv/share/Games/GTA/",
+                "host": "pc", "state": "copying", "done": 5 << 30, "total": 200 << 30, "files": 120,
+                "filesDone": 20, "speed": 20 << 20, "file": "game/audio.rpf", "error": "",
+                "wish": {"paused": False, "limit": 20}, "applied": {"paused": False, "limit": 20},
+                "log": ["17:00:00 rsync started (20 MB/s)"], **kw}
+        return self.app.copy_report(cid, body)
+
+    def test_report_and_control(self):
+        self.assertEqual(self.report(), {"want": {"paused": False, "limit": 20.0}})
+        # the agent's wish counts only when the copy is new
+        self.assertEqual(self.report(wish={"paused": True, "limit": 5}), {"want": {"paused": False, "limit": 20.0}})
+        v = self.app.copy_control("gta6", {"paused": True})
+        self.assertEqual(v["want"], {"paused": True, "limit": 20.0})
+        self.app.copy_control("gta6", {"limit": "7.25"})
+        self.assertEqual(self.report()["want"], {"paused": True, "limit": 7.2})
+        c = self.app.status()["copies"][0]
+        self.assertEqual((c["id"], c["done"], c["filesDone"], c["file"], c["away"]),
+                         ("gta6", 5 << 30, 20, "game/audio.rpf", False))
+        self.assertEqual(c["applied"], {"paused": False, "limit": 20.0})
+        for bad in ({"limit": -1}, {"limit": "fast"}, {"limit": S.LIMIT_MAX + 1}):
+            with self.assertRaises(ValueError):
+                self.app.copy_control("gta6", bad)
+        with self.assertRaises(S.NoCopy):
+            self.app.copy_control("other", {"paused": True})
+        with self.assertRaises(ValueError):
+            self.report(state="exploded")
+        with self.assertRaises(ValueError):
+            self.report(cid="../x")
+        # survives a restart of the service
+        self.app = self.make_app()
+        self.assertEqual(self.app.copy_list()[0]["want"], {"paused": True, "limit": 7.2})
+
+    def test_forget_and_end(self):
+        self.report()
+        with self.assertRaises(S.Refused):  # its agent is still at it
+            self.app.copy_forget("gta6")
+        self.app.copies["gta6"]["at"] -= S.COPY_AWAY_S + 1
+        self.assertTrue(self.app.copy_list()[0]["away"])
+        self.app.copy_forget("gta6")
+        self.assertEqual(self.app.copy_list(), [])
+        self.report(state="done", done=200 << 30)
+        self.assertTrue(self.app.copy_list()[0]["finished"])
+        with self.assertRaises(S.Refused):
+            self.app.copy_control("gta6", {"paused": True})
+        self.app.copy_forget("gta6")
+        for i in range(S.COPIES_MAX):
+            self.report(cid=f"c{i}")
+        with self.assertRaises(S.Refused):
+            self.report(cid="one-too-many")
+
+    def test_http(self):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def call(method, path, body=None):
+            req = urllib.request.Request(base + path, method=method, data=json.dumps(body or {}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        self.assertEqual(call("POST", "/api/copies/gta6/control", {"paused": True})[0], 404)
+        code, r = call("POST", "/api/copies/gta6/report", {"state": "copying", "wish": {"limit": 10}})
+        self.assertEqual((code, r), (200, {"want": {"paused": False, "limit": 10.0}}))
+        code, r = call("POST", "/api/copies/gta6/control", {"paused": True, "limit": 0})
+        self.assertEqual((code, r["want"]), (200, {"paused": True, "limit": 0.0}))
+        self.assertEqual(call("POST", "/api/copies/gta6/report", {"state": "nope"})[0], 400)
+        self.assertEqual(call("DELETE", "/api/copies/gta6")[0], 409)
+        self.assertEqual(call("POST", "/api/copies/gta6/report", {"state": "done"})[0], 200)
+        self.assertEqual(call("DELETE", "/api/copies/gta6"), (200, {"ok": True}))
+        self.assertEqual(call("POST", "/api/copies/Bad.Id/report", {"state": "copying"})[0], 404)
+
+
 if __name__ == "__main__":
     unittest.main()
