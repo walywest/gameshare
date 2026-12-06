@@ -28,7 +28,7 @@
 in {
   # The hardware is unknown when this is built (before the machine said hello), so the
   # kernel gets the drivers for any of it.
-  imports = [(modulesPath + "/profiles/all-hardware.nix")];
+  imports = [(modulesPath + "/profiles/all-hardware.nix") ./power.nix];
   hardware.enableRedistributableFirmware = true;
 
   networking.hostName = name;

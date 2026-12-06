@@ -50,6 +50,7 @@ nodes/             flake for followers (see "Followers" below): the USB stick an
   tools/serve-installer.sh  a temporary read-only SMB share of such a view, to one machine only
   tools/install-helper.ps1  on the owner's PC, elevated: runs the installer from the share, at the priority in control.txt
   tools/copy-agent.py  rsync onto a follower that the page follows and steers (Transfers: pause, resume, speed)
+  power.nix, power/powerd.py  energy saving that keeps a machine reachable: screen off, power-saver when idle
   disk.nix         disko: BIOS boot, ESP, 20G root, the rest as the data disk
   common.nix, keys.nix  both: key-only SSH (Claude's and the owner's keys), the master's cache
 modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/svc/nodes/)
@@ -215,6 +216,22 @@ The owner asked to follow, pause and throttle a big copy (GTA VI's installed fol
 - **Without the homelab** the copy carries on as last told. Stopping the agent keeps what's copied; running it again carries on.
 - **State:** `copies.json` in the nodes service; the page draws it under Transfers and in the Overview tile.
 - **Tests:** `nodes/tools/tests/test_copy_agent.py` runs the real agent and rsync (local folders) against a real nodes service. The page was driven in headless Chrome over CDP: Pause, a speed, Resume, done, Forget.
+
+## Energy saving (`nodes/power.nix`, 2026-12-06)
+The owner asked for both machines to darken their screen after 1 min idle and save energy whenever they aren't used, without becoming unreachable.
+- **`homelab-power.service`** (root, `nodes/power/powerd.py`, stdlib) checks every 5 s:
+  - input on `/dev/input/event*`;
+  - the lid;
+  - CPU share of all cores;
+  - network bytes on every interface but lo.
+- **Screen:** the backlight goes off through `bl_power` after 60 s without input or with the lid shut, whether a text console or Hyprland is showing. The next input turns it back on.
+- **Power:** power-profiles-daemon `balanced` while busy, meaning input in the last 5 min, CPU over 25% or network over 1 MB/s. `power-saver` after 3 quiet minutes. Busy switches at once.
+- **Nothing sleeps:** the lid is ignored by logind on both machines.
+- **State:** `/run/homelab-power/state.json`. Thresholds are `POWER_*` environment variables.
+- **The master's copy** lives in its NixOS config as `modules/homelab-power.nix` and `modules/homelab-power/powerd.py`. Keep it the same as the repo's.
+- **node1 is built by hand,** as before: `nix build --impure path:nodes#follower` on the master, with `HOMELAB_NODE=node1`, `HOMELAB_DISK` (nodes.json), `HOMELAB_CACHE_KEY`, `HOMELAB_DESKTOP=<master's nix-config>`, `HOMELAB_MISSION=1` and `HOMELAB_WIFI_SSID`, on nodes/flake.lock.
+  - Root the result in `roots/` and restart the nodes service, so its cache serves it.
+  - On node1: `nix-store -r` from the master's cache, then `switch-to-configuration test`, verify, then make it the boot default.
 
 ## Installing a game on the owner's PC from a follower (`nodes/tools/`, 2026-12-04)
 FitGirl releases come as *stored* RAR volumes around `setup.exe` + `fg-*.bin`. The owner's rules: don't extract anything onto the PC, never delete RAR volumes, and let the PC's CPU do the install at a priority it can change while they play. How GTA VI went (148 GB of RARs on node1 → 209 GB installed on `C:\Games`):
