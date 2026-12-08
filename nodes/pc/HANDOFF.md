@@ -36,12 +36,22 @@ Read this first if you pick the migration up in a new session. State as of 2026-
 - Image built (3.9 GB, 747 packages). Games: FC 27 safe; Witcher via `games-copy.sh` (unit `pc-games-fast`).
 - run.sh rehearsed in QEMU with the real image, green: installed disk boots alone, CachyOS 7.3.8,
   system running, no failed units. run.sh, watch.sh, dotfiles and items.json are on the homelab.
-- Chrome closed; `pc-browsers` re-sends the browser profiles once the essentials copy ends.
+
+## Done (14:40): every copy safe, final check ALL GREEN
+- Plan: 21 items to restore (14 phone, 5 homelab, 2 games). `.migration` 19 items 66.4 GiB, games 126 GiB.
+  System image checksum OK, password hash present. Check script: run.sh's preflight minus the PC
+  (`PC_SOURCE_ONLY=1 . run.sh`, `plan`, image sha256, password hash).
+- Phone copies: rclone rcat spools to the homelab's /tmp (filled its disk); the agent now streams with
+  `--curl-put`. The phone takes ~39 MiB/s in all (its Wi-Fi), read back 38 MiB/s.
+- WSL folders packed on the PC (`--pack-here`); Windows Videos/Downloads sent raw (`--raw`, same
+  `.tar.zst` name). Restore and check unpack with `zstd -dcqf`, which passes a raw tar through.
+- Browser profiles: the morning copy (Chrome was open then); the owner chose no re-send.
+  Chrome password exports: item `win-passwords` (homelab) → `~/Windows/Documents/`; import into
+  Chrome on CachyOS, then delete the CSVs.
 
 ## Steps left (in order)
-1. Copies done: `journalctl --user -u pc-essentials-boot -u pc-games-fast -u pc-browsers` in WSL shows
-   every item "safe" (also the page's Transfers).
-2. Preflight dry check on the homelab: `PC_SOURCE_ONLY=1` sources run.sh's functions; `plan` lists problems.
+1. (done) Copies.
+2. (done) Final check.
 3. Owner confirms right before arming (confirm-before-deleting).
 4. Arm: `ssh homelab 'echo armed > /var/lib/homelab-pc/mode'`.
 5. Owner: stick in the PC, reboot into the BIOS (Del): Secure Boot **Disabled**, Boot Option #1 = the SanDisk,
