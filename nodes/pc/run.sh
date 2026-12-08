@@ -533,6 +533,12 @@ if "MOZ_LEGACY_PROFILES" not in env:
     open("/etc/environment", "a").write("MOZ_LEGACY_PROFILES=1\n")
 print("firefox profile:", used or "Profile0")
 PY
+  # Chrome: the Windows profiles go where Linux Chrome looks. History, bookmarks, open tabs and
+  # extensions carry over; passwords and cookies are locked to Windows (DPAPI) and come back
+  # through Chrome's sync once the owner signs in.
+  onpc "src='/home/$U/Windows/AppData/Local/Google/Chrome/User Data'; dst=/home/$U/.config/google-chrome
+    if [ -f \"\$src/Local State\" ] && [ ! -e \"\$dst\" ]; then mkdir -p /home/$U/.config && cp -a \"\$src\" \"\$dst\" && echo 'chrome profiles in place'; fi" ||
+    log "chrome profiles failed"
   onpc "chown -R $U:$U /home/$U" || log "chown of /home/$U failed"
   [ "$left" = 0 ] || die "$left items are still on the phone only"
   set_state done
