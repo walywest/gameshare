@@ -95,39 +95,60 @@ hl.animation({ leaf = "border",     enabled = true, speed = 6, bezier = "default
 hl.animation({ leaf = "fade",       enabled = true, speed = 4, bezier = "default" })
 hl.animation({ leaf = "workspaces", enabled = true, speed = 4, bezier = "tide",    style = "slidefade 12%" })
 
--- Keys
-local mod = "SUPER"
+-- Keys: the same as the homelab's (~/.config/hypr/hyprland.lua in its nix-config).
+-- Apps the PC doesn't have yet fall back to what it has: kitty for foot, rofi for wofi,
+-- firefox for Chrome; the file manager, bluetooth and network pickers need packages.
+local mainMod = "SUPER"
+local alt     = "ALT"
+local fileManager = "kitty -e sh -c 'command -v yazi >/dev/null && exec yazi || exec $SHELL'"
 
-hl.bind(mod .. " + Return", hl.dsp.exec_cmd(terminal))
-hl.bind(mod .. " + D",      hl.dsp.exec_cmd(menu))
-hl.bind(mod .. " + B",      hl.dsp.exec_cmd(browser))
-hl.bind(mod .. " + Q",      hl.dsp.window.close())
-hl.bind(mod .. " + F",      hl.dsp.window.fullscreen())
-hl.bind(mod .. " + V",      hl.dsp.window.float({ action = "toggle" }))
-hl.bind(mod .. " + P",      hl.dsp.window.pseudo())
-hl.bind(mod .. " + J",      hl.dsp.layout("togglesplit"))
-hl.bind(mod .. " + L",      hl.dsp.exec_cmd("loginctl lock-session"))
-hl.bind(mod .. " + N",      hl.dsp.exec_cmd("swaync-client -t -sw"))
-hl.bind(mod .. " + SHIFT + Escape", hl.dsp.exit())
+hl.bind(alt .. " + Return", hl.dsp.exec_cmd(terminal))
+hl.bind(alt .. " + Q",      hl.dsp.window.close())
+hl.bind(mainMod .. " + M",  hl.dsp.exit())
+hl.bind(alt .. " + E",      hl.dsp.exec_cmd(fileManager))
+hl.bind(mainMod .. " + V",  hl.dsp.window.float({ action = "toggle" }))
+hl.bind(alt .. " + SPACE",  hl.dsp.exec_cmd(menu))
+hl.bind(alt .. " + B",      hl.dsp.exec_cmd("blueman-manager"))
+hl.bind(mainMod .. " + N",  hl.dsp.exec_cmd("networkmanager_dmenu"))
+hl.bind(alt .. " + G",      hl.dsp.exec_cmd(browser))
+hl.bind(mainMod .. " + P",  hl.dsp.window.pseudo())
 
-for _, dir in ipairs({ "left", "right", "up", "down" }) do
-    hl.bind(mod .. " + " .. dir,             hl.dsp.focus({ direction = dir }))
-    hl.bind(mod .. " + SHIFT + " .. dir,     hl.dsp.window.move({ direction = dir }))
+-- Window switcher
+hl.bind("CTRL + SPACE", hl.dsp.exec_cmd("rofi -show window"))
+
+-- Focus movement (vim-style)
+hl.bind(alt .. " + l", hl.dsp.focus({ direction = "right" }))
+hl.bind(alt .. " + h", hl.dsp.focus({ direction = "left" }))
+hl.bind(alt .. " + k", hl.dsp.focus({ direction = "up" }))
+hl.bind(alt .. " + j", hl.dsp.focus({ direction = "down" }))
+
+-- Workspace switching and window moving
+for i = 1, 10 do
+    local key = i % 10
+    hl.bind(alt .. " + " .. key,         hl.dsp.focus({ workspace = i }))
+    hl.bind(alt .. " + SHIFT + " .. key, hl.dsp.window.move({ workspace = i }))
 end
 
-for i = 1, 9 do
-    hl.bind(mod .. " + " .. i,           hl.dsp.focus({ workspace = i }))
-    hl.bind(mod .. " + SHIFT + " .. i,   hl.dsp.window.move({ workspace = i }))
-end
-hl.bind(mod .. " + mouse_down", hl.dsp.focus({ workspace = "e+1" }))
-hl.bind(mod .. " + mouse_up",   hl.dsp.focus({ workspace = "e-1" }))
+-- Special workspace (scratchpad)
+hl.bind(alt .. " + S",         hl.dsp.workspace.toggle_special("magic"))
+hl.bind(alt .. " + SHIFT + S", hl.dsp.window.move({ workspace = "special:magic" }))
 
-hl.bind(mod .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true })
-hl.bind(mod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
+-- Scroll through workspaces
+hl.bind(mainMod .. " + mouse_down", hl.dsp.focus({ workspace = "e+1" }))
+hl.bind(mainMod .. " + mouse_up",   hl.dsp.focus({ workspace = "e-1" }))
 
--- Volume and media keys (also on the lock screen)
-hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
-hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"),      { locked = true, repeating = true })
+-- Move/resize windows with mouse
+hl.bind(mainMod .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true })
+hl.bind(mainMod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
+
+-- Extras the homelab doesn't bind (no clash with the above)
+hl.bind(mainMod .. " + F", hl.dsp.window.fullscreen())
+hl.bind(mainMod .. " + L", hl.dsp.exec_cmd("loginctl lock-session"))
+hl.bind(mainMod .. " + SHIFT + N", hl.dsp.exec_cmd("swaync-client -t -sw"))
+
+-- Volume (up to 140 %, as on the homelab) and media keys, also on the lock screen
+hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1.4 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
+hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1.4 @DEFAULT_AUDIO_SINK@ 5%-"), { locked = true, repeating = true })
 hl.bind("XF86AudioMute",        hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),     { locked = true })
 hl.bind("XF86AudioMicMute",     hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"),   { locked = true })
 hl.bind("XF86AudioPlay",        hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
