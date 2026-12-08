@@ -241,6 +241,8 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <pre id="nd-log" hidden></pre>
     <h3>Machines</h3>
     <div id="nd-nodes"></div>
+    <h3>Phones</h3>
+    <div id="nd-phones"></div>
   </section>
 
   <section id="nixos" class="page" data-page="nixos">
@@ -1447,7 +1449,7 @@ async function loadNodes() {
   catch (e) {
     ndStatus = null;
     $("nd-facts").textContent = "The followers service isn't available: " + e.message;
-    for (const id of ["nd-image", "nd-sticks", "nd-nodes"]) $(id).innerHTML = "";
+    for (const id of ["nd-image", "nd-sticks", "nd-nodes", "nd-phones"]) $(id).innerHTML = "";
     renderCopies();
     ndBusy = false; return;
   }
@@ -1552,6 +1554,20 @@ async function loadNodes() {
     </div>`;
   }).join("") : `<div class="empty">No machines yet. Boot one from the stick: it shows up here while it installs.</div>`;
 
+  // phones (phone/): they lend their app's own folders over WebDAV
+  $("nd-phones").innerHTML = (d.phones || []).length ? d.phones.map(p => `<div class="card"><div class="card-head">
+      <span class="name">${esc(p.name)}</span> <span class="meta">${esc(p.model || "")}</span>
+      <span class="badge ${p.state === "online" ? "s-ok" : "s-bad"}">${esc(p.state)}</span>
+      ${p.repair ? `<span class="badge s-warn">Re-pair allowed</span>` : `<button class="small" data-phrepair="${esc(p.name)}">Re-pair</button>`}
+      <button class="small danger" data-phforget="${esc(p.name)}">Forget</button></div>
+      <div class="facts">${esc([`${p.ip}:${p.port}`, p.android ? "Android " + p.android : "",
+        p.battery != null ? `battery ${p.battery}%${p.charging ? ", charging" : ""}` : "",
+        p.lastSeen ? `heard from ${ago(p.lastSeen * 1000)} ago` : ""].filter(Boolean).join(" · "))}</div>
+      ${(p.volumes || []).map(v => `<div class="facts">${esc(v.name)}: ${bytes(v.free)} lent, of ${bytes(v.total)}</div>
+        ${v.total ? `<div class="minibar"><div style="width:${(100 * (v.total - v.free) / v.total).toFixed(1)}%"></div></div>` : ""}`).join("")}
+    </div>`).join("") : `<div class="empty">No phones yet. On the phone, open this page's address with
+      <code>/dl?path=Phone/homelab-node.apk</code>, install it (allow installing from the browser) and press Start.</div>`;
+
   renderNodeDownloads();
   renderCopies();
   ndBusy = im.state === "building" || (ndWrite && ndWrite.state === "running") ||
@@ -1590,6 +1606,13 @@ $("nodes").addEventListener("click", async e => {
       const j = await nxApi("POST", "/api/usb/write", { device: b.dataset.ndwrite, image: ndLastImage.iso });
       ndWrite = { id: j.id, title: j.title, state: "running", line: "" };
     }, "Writing the stick.");
+  }
+  if (b.dataset.phrepair) return act(() => api("POST", `${ND}/api/phones/${b.dataset.phrepair}/repair`, {}),
+    `${b.dataset.phrepair} gets a new key at its next check-in (within a minute), or press Re-pair on the phone.`);
+  if (b.dataset.phforget) {
+    if (!confirm(`Forget ${b.dataset.phforget}?\n\nThe homelab drops it and its key. Nothing on the phone is deleted. ` +
+        "If its app is still running, it pairs again as a new phone within a minute: stop the app on the phone to keep it away.")) return;
+    return act(() => api("DELETE", `${ND}/api/phones/${b.dataset.phforget}`), `Forgot ${b.dataset.phforget}.`);
   }
   const name = b.dataset.ndcancel || b.dataset.ndretry || b.dataset.ndforget;
   if (b.dataset.ndcancel) return act(() => api("POST", `${ND}/api/nodes/${name}/cancel`, {}), `Cancelling ${name}'s install.`);

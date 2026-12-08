@@ -685,5 +685,105 @@ class TestCopies(Base):
         self.assertEqual(call("POST", "/api/copies/Bad.Id/report", {"state": "copying"})[0], 404)
 
 
+class TestPhones(Base):
+    """Phones lend storage (phone/): they check in, the page re-pairs and forgets them."""
+    ID = "0123456789abcdef0123456789abcdef"
+
+    def hello(self, token=None, pid=None, **kw):
+        body = {"id": pid or self.ID, "model": "samsung SM-A725F", "android": "14", "app": "1.0",
+                "ip": "192.168.1.50", "port": 8800, "battery": 80, "charging": True,
+                "volumes": [{"name": "internal", "free": 40 << 30, "total": 110 << 30, "reserve": 10 << 30},
+                            {"name": "sd", "free": 200 << 30, "total": 238 << 30, "reserve": 1 << 30}], **kw}
+        return self.app.phone_hello(body, f"Bearer {token}" if token else "")
+
+    def test_token_once(self):
+        r = self.hello()
+        self.assertEqual(r["name"], "phone1")
+        tok = r["token"]
+        self.assertGreaterEqual(len(tok), 40)
+        self.assertNotIn("token", self.hello(token=tok))
+        for bad in (None, "wrong", tok + "x"):
+            with self.assertRaises(S.Refused):
+                self.hello(token=bad)
+        st = self.app.status()
+        self.assertNotIn(tok, json.dumps(st))
+        p = st["phones"][0]
+        self.assertEqual((p["name"], p["state"], p["battery"], p["charging"], p["ip"], p["port"]),
+                         ("phone1", "online", 80, True, "192.168.1.50", 8800))
+        self.assertEqual(p["volumes"][1], {"name": "sd", "free": 200 << 30, "total": 238 << 30, "reserve": 1 << 30})
+        f = self.tmp / "state" / "phones.json"
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertIn(tok, f.read_text())  # kept for mounting the phone later
+        self.app = self.make_app()  # survives a restart
+        self.assertNotIn("token", self.hello(token=tok))
+        self.assertEqual(self.hello(pid="f" * 32)["name"], "phone2")
+
+    def test_repair(self):
+        tok = self.hello()["token"]
+        self.assertTrue(self.app.phone_repair("phone1")["repair"])
+        new = self.hello()["token"]  # the phone dropped its token and asked again
+        self.assertNotEqual(new, tok)
+        with self.assertRaises(S.Refused):
+            self.hello(token=tok)  # the old one is dead
+        with self.assertRaises(S.Refused):
+            self.hello()  # and Re-pair gave one new token only
+        self.assertNotIn("token", self.hello(token=new))
+        self.assertFalse(self.app.phone_list()[0]["repair"])
+        with self.assertRaises(KeyError):
+            self.app.phone_repair("phone9")
+
+    def test_offline(self):
+        self.hello()
+        self.app.phones[self.ID]["lastSeen"] -= S.PHONE_OFFLINE_S + 1
+        self.assertEqual(self.app.phone_list()[0]["state"], "offline")
+
+    def test_cleaning_and_caps(self):
+        self.hello(model="x" * 500, battery=150, charging="yes",
+                   volumes=[{"name": f"v{i}", "free": -5, "total": "lots"} for i in range(10)] + ["junk"])
+        p = self.app.phone_list()[0]
+        self.assertEqual((len(p["model"]), p["battery"], p["charging"]), (100, None, False))
+        self.assertEqual(len(p["volumes"]), S.PHONE_VOLUMES_MAX)
+        self.assertEqual(p["volumes"][0], {"name": "v0", "free": 0, "total": 0, "reserve": 0})
+        for bad in ({"ip": "8.8.8.8"}, {"ip": "100.64.0.1"}, {"ip": "127.0.0.1"}, {"ip": "nope"}, {"port": 80},
+                    {"port": "8800"}, {"port": 70000}, {"pid": "../x"}, {"pid": "short"}):
+            with self.assertRaises(ValueError):
+                self.hello(**bad) if "pid" not in bad else self.hello(pid=bad["pid"])
+        self.assertEqual(len(self.app.phone_list()), 1)
+        for i in range(1, S.PHONES_MAX):
+            self.hello(pid=f"{i:032x}")
+        with self.assertRaises(S.Refused):
+            self.hello(pid="e" * 32)
+        self.app.phone_forget("phone1")
+        self.assertEqual(len(self.app.phone_list()), S.PHONES_MAX - 1)
+        self.assertIn("token", self.hello(pid="e" * 32))  # room again
+
+    def test_http(self):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def call(method, path, body=None, auth=None):
+            h = {"Content-Type": "application/json", **({"Authorization": auth} if auth else {})}
+            req = urllib.request.Request(base + path, method=method, data=json.dumps(body or {}).encode(), headers=h)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        body = {"id": self.ID, "ip": "192.168.1.50", "port": 8800, "volumes": []}
+        code, r = call("POST", "/api/phone/hello", body)
+        self.assertEqual((code, r["name"]), (200, "phone1"))
+        tok = r["token"]
+        self.assertEqual(call("POST", "/api/phone/hello", body)[0], 409)
+        self.assertEqual(call("POST", "/api/phone/hello", body, "Bearer " + tok), (200, {"name": "phone1", "interval": 60}))
+        self.assertEqual(call("POST", "/api/phone/hello", {**body, "ip": "8.8.8.8"}, "Bearer " + tok)[0], 400)
+        self.assertEqual(call("POST", "/api/phones/phone1/repair")[0], 200)
+        self.assertIn("token", call("POST", "/api/phone/hello", body)[1])
+        self.assertNotIn("token", json.dumps(call("GET", "/api/status")[1]["phones"]))
+        self.assertEqual(call("DELETE", "/api/phones/phone1"), (200, {"ok": True}))
+        self.assertEqual(call("DELETE", "/api/phones/phone1")[0], 404)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,9 @@ modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/s
   nodesvc/builds.py   one nix build at a time; GC roots under <share>/.nodes/roots
   nodesvc/cache.py    harmonia on a private unix socket; /cache/ lets through only the roots' closures
   tests/           unittest with a fake nix, nix-store and lsblk
+phone/             Homelab node, an Android app (Kotlin, no libraries): a phone lends its app's own folders over WebDAV
+  app/src/main/java/lan/homelab/node/Dav.kt  the WebDAV subset rclone uses (plain JVM; DavTest runs it)
+  build.sh         tests, signed release APK, the exact-permissions check (key in ~/.local/share/homelab-phone)
 homelab.json       desired state: which services run and how
 devenv.nix         ONE devenv for everything (Go server package, python venv, aria2, unar)
 ```
@@ -205,6 +208,24 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
 - **Desktop and mission builds are by hand for now.** The nodes service doesn't pass `HOMELAB_DESKTOP` or `HOMELAB_MISSION`, so Rebuild or Retry for node1 on the page would build it without them. node1's own builds ran on the master with `--option substituters ""` (nothing from the internet), then a switch job on node1 that copies from the cache only and rolls back if the network is gone afterwards.
 - **Never boot a real machine off the stick as a test,** and never write a real stick, unless the owner is there for it. Rehearse in QEMU (Testing).
 - **Since 2026-12-04, node1 is built with the master allowed to substitute.** The master's 05:00 upgrade plus its GC can remove the build toolchain of the nixpkgs node1 is pinned to, and an offline build then wants to bootstrap stdenv from source. Dry-run first: it should be a few MiB of fetches on the master. node1 itself still copies only from the master's cache.
+
+## Phones as storage (`phone/`, 2026-12-08)
+The owner asked for an APK so their old Galaxy A72 lends storage to the homelab, isolated from their personal data.
+- **Isolation is the design:** no storage permission at all, so the app sees only `getExternalFilesDirs` (its own folder on the phone and on the SD card), and so does the homelab through it. `build.sh` fails unless the APK's permissions are exactly INTERNET, WAKE_LOCK, FOREGROUND_SERVICE(+_SPECIAL_USE), RECEIVE_BOOT_COMPLETED, POST_NOTIFICATIONS. Don't add a library that brings more.
+- **The app:** a `specialUse` foreground service (no time limit, unlike `dataSync`) with a partial wake lock and a Wi-Fi lock. It serves WebDAV on :8800 and checks in every 60 s.
+  - **Auth:** Bearer token, or Basic with it as password.
+  - **Network:** private peers only, over wlan/eth, never mobile data.
+  - **Space:** a "keep free" reserve, 507 past it.
+- **Pairing** (`modules/nodes`, `phones.json` 0600):
+  - The first hello gets the token, once.
+  - Later hellos must carry it (409 otherwise).
+  - Re-pair on the page lets the next hello get a new one.
+  - Forget drops the record and token, nothing on the phone.
+  - Offline after 180 s.
+  - Tokens are kept for mounting later (`rclone mount` with `RCLONE_WEBDAV_BEARER_TOKEN`); the API never returns them.
+- **The release key** is outside the repo, in `~/.local/share/homelab-phone/` on the WSL machine. Losing it means an update can't install over the app, and uninstalling erases the phone's stored data.
+- **The APK on the box:** `<share>/Phone/homelab-node.apk`, which the phone downloads from `/dl?path=Phone/homelab-node.apk`.
+- **Not yet:** mounting phones on the master (phase 2, with the followers), and any run on a real phone or emulator. Only the WebDAV logic is tested, in JVM tests. rclone interop is untested.
 
 ## Copies onto a follower from the page (`nodes/tools/copy-agent.py`, 2026-12-05)
 The owner asked to follow, pause and throttle a big copy (GTA VI's installed folder, 224 GB, from the PC onto node1) from the page.

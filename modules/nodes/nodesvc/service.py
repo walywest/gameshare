@@ -23,12 +23,21 @@ Copies onto a follower (nodes/tools/copy-agent.py): the same idea for rsync
 from another machine. Its agent reports every few seconds (POST
 /api/copies/<id>/report) and gets back what the page wants: paused or not, and
 the speed limit. State in copies.json.
+
+Phones (phone/, the Android app): a phone lends its app's own folders over WebDAV.
+It checks in every 60 s (POST /api/phone/hello) with its address, volumes and
+battery. The first hello pairs it: the reply carries its token, once. Later hellos
+must carry that token (Authorization: Bearer); Re-pair on the page lets the next
+hello get a new one. Tokens live in phones.json (0600), for mounting the phone
+later, and are never returned by the API.
 """
 from __future__ import annotations
 
 import collections
 import glob
 import hashlib
+import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -65,6 +74,14 @@ COPY_STATES = ("starting", "copying", "paused", "waiting", "verifying", "done", 
 COPY_ENDED = ("done", "failed")
 LIMIT_MAX = 10_000          # MB/s (MiB, as the page shows them)
 
+PHONE_ID = re.compile(r"^[0-9a-f]{16,64}$")
+PHONE_NAME = re.compile(r"^phone[0-9]{1,3}$")
+VOLUME = re.compile(r"^[a-z0-9_-]{1,20}$")
+PHONES_MAX = 16
+PHONE_VOLUMES_MAX = 4
+PHONE_OFFLINE_S = 180       # it checks in every 60 s
+LAN_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fe80::/10", "fc00::/7")]
+
 STICK_STEPS = ("countdown", "cancelled", "partitioning", "copying", "installing", "rebooting", "failed")
 ERASING = ("partitioning", "copying", "installing")
 
@@ -100,6 +117,7 @@ class App:
         self.nodes: dict[str, dict] = U.read_json(self.state / "nodes.json", {})
         self.image: dict = U.read_json(self.state / "image.json", {})
         self.copies: dict[str, dict] = U.read_json(self.state / "copies.json", {})
+        self.phones: dict[str, dict] = U.read_json(self.state / "phones.json", {})
         self._copies_saved = 0.0
         self.image_job = {"state": "idle", "error": "", "started": 0.0, "finished": 0.0}
         self.image_log: collections.deque[str] = collections.deque(maxlen=400)
@@ -647,4 +665,100 @@ class App:
         return {"master": self.master(), "image": self.image_info(), "building": self.builder.busy,
                 "free": U.nix_free(), "minFree": self.min_free, "countdown": self.countdown, "sticks": sticks,
                 "sticksError": sticks_error, "nodes": self.node_list(), "cache": self.cache.info(),
-                "wifi": self.wifi_info(), "copies": self.copy_list()}
+                "wifi": self.wifi_info(), "copies": self.copy_list(), "phones": self.phone_list()}
+
+    # ── phones (phone/) ──────────────────────────────────────────────────────
+    def _save_phones(self) -> None:
+        U.write_json(self.state / "phones.json", self.phones, mode=0o600)
+
+    @staticmethod
+    def _phone_facts(body: dict) -> dict:
+        try:
+            ip = ipaddress.ip_address(str(body.get("ip") or ""))
+        except ValueError:
+            raise ValueError("bad ip: the phone must be on Wi-Fi") from None
+        if not any(ip in n for n in LAN_NETS if n.version == ip.version):
+            raise ValueError(f"{ip} isn't an address on this network")
+        port = body.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+            raise ValueError("bad port")
+        battery = body.get("battery")
+        if not isinstance(battery, int) or isinstance(battery, bool) or not 0 <= battery <= 100:
+            battery = None
+        vols, seen = [], set()
+        for v in body.get("volumes") if isinstance(body.get("volumes"), list) else []:
+            if len(vols) >= PHONE_VOLUMES_MAX:
+                break
+            if isinstance(v, dict) and VOLUME.match(str(v.get("name") or "")) and v["name"] not in seen:
+                seen.add(v["name"])
+                vols.append({"name": v["name"], "free": _int(v.get("free")), "total": _int(v.get("total")),
+                             "reserve": _int(v.get("reserve"))})
+        return {"model": _text(body.get("model"), 100), "android": _text(body.get("android"), 20),
+                "app": _text(body.get("app"), 20), "ip": str(ip), "port": port, "battery": battery,
+                "charging": body.get("charging") is True, "volumes": vols}
+
+    def phone_hello(self, body: dict, auth: str = "") -> dict:
+        """A phone's check-in. Pairs it on its first hello (the only reply that carries its token);
+        after that its token must come along, unless the page allowed a Re-pair."""
+        pid = str(body.get("id") or "")
+        if not PHONE_ID.match(pid):
+            raise ValueError("bad phone id")
+        facts = self._phone_facts(body)
+        given = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        with self.lock:
+            p = self.phones.get(pid)
+            token = ""
+            if p is None:
+                if len(self.phones) >= PHONES_MAX:
+                    raise Refused(f"{PHONES_MAX} phones are paired already: forget one on the page")
+                taken = {x.get("name") for x in self.phones.values()}
+                name = next(f"phone{i}" for i in range(1, 1000) if f"phone{i}" not in taken)
+                p = self.phones[pid] = {"name": name, "created": time.time()}
+                token = secrets.token_urlsafe(32)
+            elif p.get("repair"):
+                token = secrets.token_urlsafe(32)
+            elif not (given and hmac.compare_digest(given.encode(), str(p.get("token", "")).encode())):
+                raise Refused(f"{p['name']} is paired already: press Re-pair for it on the homelab page first")
+            if token:
+                p.update(token=token, repair=False, paired=time.time())
+            p.update(facts, lastSeen=time.time())
+            self._save_phones()
+            out = {"name": p["name"], "interval": 60}
+            if token:
+                out["token"] = token
+            return out
+
+    def _phone(self, name: str) -> tuple[str, dict]:
+        for pid, p in self.phones.items():
+            if p.get("name") == name:
+                return pid, p
+        raise KeyError(name)
+
+    def phone_repair(self, name: str) -> dict:
+        """From the page: the phone's next hello gets a new token (the old one stops working then)."""
+        with self.lock:
+            _, p = self._phone(name)
+            p["repair"] = True
+            self._save_phones()
+            return self._phone_view(p, time.time())
+
+    def phone_forget(self, name: str) -> None:
+        """Drops the phone and its token. Nothing on the phone is touched."""
+        with self.lock:
+            pid, _ = self._phone(name)
+            del self.phones[pid]
+            self._save_phones()
+
+    @staticmethod
+    def _phone_view(p: dict, now: float) -> dict:
+        v = {k: p.get(k) for k in ("name", "model", "android", "app", "ip", "port", "battery", "charging",
+                                   "volumes", "lastSeen", "created", "paired")}
+        v["state"] = "online" if now - (p.get("lastSeen") or 0) <= PHONE_OFFLINE_S else "offline"
+        v["repair"] = bool(p.get("repair"))
+        return v
+
+    def phone_list(self) -> list[dict]:
+        now = time.time()
+        with self.lock:
+            return [self._phone_view(p, now) for p in
+                    sorted(self.phones.values(), key=lambda p: int(str(p.get("name", "phone0"))[5:] or 0))]

@@ -18,6 +18,9 @@ server proxies it at /svc/nodes/.
   POST /api/copies/<id>/report      from a copy's agent (nodes/tools/copy-agent.py): its progress; answers what the page wants
   POST /api/copies/<id>/control     {paused, limit}: from the page; the agent picks it up within seconds
   DELETE /api/copies/<id>           forget a copy that's over, or whose agent is gone
+  POST /api/phone/hello             from a phone (phone/): its facts; the first reply carries its token
+  POST /api/phones/<name>/repair    let the phone's next hello get a new token
+  DELETE /api/phones/<name>         forget a phone (nothing on it is touched)
   GET  /cache/...                   the package cache, for what followers are made of
 
 Writing a stick isn't here: it needs root, so the NixOS unit does it
@@ -39,6 +42,7 @@ from .service import App, NoCopy, Refused
 log = logging.getLogger("nodes")
 MAX_BODY = 1 << 20
 COPY = re.compile(r"^/api/copies/([a-z0-9][a-z0-9_-]{0,39})(/report|/control)?$")
+PHONE = re.compile(r"^/api/phones/(phone[0-9]{1,3})(/repair)?$")
 NODE = re.compile(r"^/api/nodes/(node[0-9]{1,3})(/cancel|/retry|/downloads|/actions|/mission|/inbox/[0-9a-f]{8})?$")
 
 
@@ -109,6 +113,11 @@ def make_handler(app: App):
                 return self._run(lambda: app.hello(self._body()))
             if path == "/api/progress":
                 return self._run(lambda: app.progress(self._body()))
+            if path == "/api/phone/hello":
+                return self._run(lambda: app.phone_hello(self._body(), self.headers.get("Authorization") or ""))
+            ph = PHONE.match(path)
+            if ph and ph.group(2) == "/repair":
+                return self._run(lambda: app.phone_repair(ph.group(1)))
             if path == "/api/image/build":
                 return self._run(lambda: (app.build_image(), {"ok": True})[1])
             if path == "/api/wifi":
@@ -132,6 +141,9 @@ def make_handler(app: App):
             self._json(404, {"error": "not found"})
 
         def do_DELETE(self):  # noqa: N802
+            ph = PHONE.match(urlsplit(self.path).path)
+            if ph and not ph.group(2):
+                return self._run(lambda: (app.phone_forget(ph.group(1)), {"ok": True})[1])
             c = COPY.match(urlsplit(self.path).path)
             if c and not c.group(2):
                 return self._run(lambda: (app.copy_forget(c.group(1)), {"ok": True})[1])
