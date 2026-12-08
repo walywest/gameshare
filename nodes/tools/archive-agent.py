@@ -65,13 +65,14 @@ SPEED_WINDOW_S = 20
 MARGIN = {"homelab": 10 * GIB, "phone": 1 * GIB}
 END_REPORT_S = 600
 SHARE = "/home/dumbledoor/gameshare/games"
+PHONE_DIR = "internal/migration"  # the archives' folder on the phone
 
 # Sourced on the homelab before any phone command: $RC is rclone, $REM the folder on
 # the phone. The token is read there from the nodes service's phones.json, so it
 # never crosses the network to this machine and never shows in a command line.
 PHONE_PRELUDE = r"""
 RC=__SHARE__/.nodes/roots/pc-prefetch/bin/rclone
-REM=:webdav:internal/migration
+REM=:webdav:__PHONE_DIR__
 eval "$(python3 - <<'PY'
 import json, shlex
 d = json.load(open("__SHARE__/.nodes/phones.json"))
@@ -184,7 +185,7 @@ class Agent:
         self.D = shlex.quote(a.dest)
         self.margin = None if a.margin_gib is None else int(a.margin_gib * GIB)
         self.prelude = (open(a.phone_prelude).read() if a.phone_prelude else PHONE_PRELUDE) \
-            .replace("__SHARE__", SHARE).replace("__PHONE__", a.phone)
+            .replace("__SHARE__", SHARE).replace("__PHONE_DIR__", PHONE_DIR).replace("__PHONE__", a.phone)
         self.want = {"paused": False, "limit": float(a.limit)}
         self.state, self.error, self.file = "starting", "", ""
         self.manifest: dict = {"items": {}}
@@ -277,7 +278,16 @@ class Agent:
         x = shlex.quote(it["name"])
         if it["store"] == "homelab":
             return f"mkdir -p {self.D} && zstd -T0 -3 -q -f -o {self.D}/{x}.tar.zst.part"
-        pack = "" if self.a.pack_here else "zstd -T0 --adapt=min=3,max=12 -q -c | "
+        pack = "" if self.a.pack_here or self.a.raw else "zstd -T0 --adapt=min=3,max=12 -q -c | "
+        if self.a.curl_put and re.fullmatch(r"[A-Za-z0-9._-]+", it["name"]):
+            # rclone can't stream to a plain WebDAV server: rcat spools the whole stream to
+            # the homelab's /tmp first. curl -T - streams it (chunked) with nothing on disk;
+            # the token goes in through a builtin, never on a command line.
+            url = f'"${{RCLONE_WEBDAV_URL}}{PHONE_DIR}/{it["name"]}.tar.zst.part"'
+            put = ('curl -sS --fail -o /dev/null -H Expect: '
+                   '-H @<(printf "Authorization: Bearer %s\\n" "$RCLONE_WEBDAV_BEARER_TOKEN") '
+                   f'-T - {url}')
+            return self.phone(f'$RC mkdir "$REM" -q && {pack}{put}')
         return self.phone(f'$RC mkdir "$REM" -q && {pack}$RC rcat "$REM/"{x}.tar.zst.part -q')
 
     def check_script(self, it: dict) -> str:
@@ -285,7 +295,8 @@ class Agent:
         if it["store"] == "homelab":
             return (f"zstd -t -q {self.D}/{x}.tar.zst.part && "
                     f"zstd -dcq {self.D}/{x}.tar.zst.part | sha256sum | cut -c1-64")
-        return self.phone(f'$RC cat "$REM/"{x}.tar.zst.part -q | zstd -dcq | sha256sum | cut -c1-64')
+        # -f: a --raw item is a plain tar, which zstd passes through as is
+        return self.phone(f'$RC cat "$REM/"{x}.tar.zst.part -q | zstd -dcqf | sha256sum | cut -c1-64')
 
     def commit_script(self, it: dict, sha: str) -> str:
         x = shlex.quote(it["name"])
@@ -343,7 +354,7 @@ class Agent:
         r = self.popen(self.put_script(it), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         # --pack-here: phone items are compressed on this machine (the homelab only relays)
         z = None
-        if self.a.pack_here and it["store"] == "phone":
+        if self.a.pack_here and not self.a.raw and it["store"] == "phone":
             zc = [self.a.zstd, "-T0", "-3", "-q", "-c"]
             if shutil_which("nice"):
                 zc = ["nice", "-n", "10"] + zc
@@ -635,6 +646,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pack-here", action="store_true",
                     help="compress phone items on this machine, not on the homelab (it only relays them)")
     ap.add_argument("--zstd", default="zstd", help="the zstd to use with --pack-here")
+    ap.add_argument("--curl-put", action="store_true",
+                    help="upload phone items with curl (streams) instead of rclone rcat (spools to /tmp)")
+    ap.add_argument("--raw", action="store_true",
+                    help="phone items go as plain tar, not compressed anywhere (same file name; "
+                         "the check and the restore unpack with zstd -dcqf, which passes it through)")
     ap.add_argument("--margin-gib", type=float, help="free space to leave on the store (default: 10 GiB homelab, 1 GiB phone)")
     ap.add_argument("items")
     a = ap.parse_args(argv)

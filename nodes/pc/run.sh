@@ -171,7 +171,7 @@ extract() {
   local runner=$1 dest=$2 want=$3 got
   got=$($runner "d=$(q "$dest"); mkdir -p \"\$d\" && f=\$(mktemp -u) && mkfifo \$f &&
     { sha256sum <\$f | cut -c1-64 >\$f.sha & } &&
-    zstd -dcq | tee \$f | tar -C \"\$d\" --no-same-owner --warning=no-unknown-keyword -xpf -; rc=\$?; wait;
+    zstd -dcqf | tee \$f | tar -C \"\$d\" --no-same-owner --warning=no-unknown-keyword -xpf -; rc=\$?; wait;
     echo \"\$rc \$(cat \$f.sha)\"; rm -f \$f \$f.sha" | tail -1)
   if [ "${got%% *}" != 0 ] || [ "${got#* }" != "$want" ]; then
     log "  unpacked with '$got', wanted '0 $want'"
