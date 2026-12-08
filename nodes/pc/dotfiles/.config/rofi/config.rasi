@@ -1,0 +1,13 @@
+configuration {
+  modi: "drun,run,window";
+  show-icons: true;
+  icon-theme: "Adwaita";
+  font: "JetBrainsMono Nerd Font 12";
+  drun-display-format: "{name}";
+  display-drun: "summon";
+  display-run: "run";
+  display-window: "windows";
+  terminal: "kitty";
+}
+
+@theme "eldritch"

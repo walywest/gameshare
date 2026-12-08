@@ -1,0 +1,73 @@
+// Waybar on the PC: eldritch palette (see style.css). Text labels instead of icon glyphs.
+{
+  "layer": "top",
+  "position": "top",
+  "height": 30,
+  "spacing": 6,
+  "modules-left": ["hyprland/workspaces", "hyprland/window"],
+  "modules-center": ["clock"],
+  "modules-right": ["cpu", "memory", "temperature", "wireplumber", "network", "tray", "custom/notifications"],
+
+  "hyprland/workspaces": {
+    "format": "{name}",
+    "on-click": "activate",
+    "sort-by-number": true
+  },
+  "hyprland/window": {
+    "max-length": 60,
+    "separate-outputs": true
+  },
+  "clock": {
+    "format": "{:%a %d %b  %H:%M}",
+    "tooltip-format": "<tt>{calendar}</tt>"
+  },
+  "cpu": {
+    "format": "<span color='#b8a24a'>cpu</span> {usage}%",
+    "interval": 3
+  },
+  "memory": {
+    "format": "<span color='#b8a24a'>mem</span> {used:0.1f}G",
+    "interval": 5
+  },
+  // Ryzen's k10temp sits at 00:18.3
+  "temperature": {
+    "hwmon-path-abs": "/sys/devices/pci0000:00/0000:00:18.3/hwmon",
+    "input-filename": "temp1_input",
+    "critical-threshold": 85,
+    "format": "<span color='#b8a24a'>tctl</span> {temperatureC}°C"
+  },
+  "wireplumber": {
+    "format": "<span color='#b8a24a'>vol</span> {volume}%",
+    "format-muted": "<span color='#8a2b2b'>vol</span> muted",
+    "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+    "scroll-step": 5
+  },
+  "network": {
+    "format-ethernet": "<span color='#b8a24a'>net</span> {ipaddr}",
+    "format-wifi": "<span color='#b8a24a'>wifi</span> {essid}",
+    "format-disconnected": "<span color='#8a2b2b'>net</span> offline",
+    "tooltip-format": "{ifname} {ipaddr}/{cidr} via {gwaddr}"
+  },
+  "tray": {
+    "spacing": 8
+  },
+  "custom/notifications": {
+    "exec": "swaync-client -swb",
+    "return-type": "json",
+    "format": "{icon}",
+    "format-icons": {
+      "none": "◇",
+      "notification": "◈",
+      "dnd-none": "◌",
+      "dnd-notification": "◉",
+      "inhibited-none": "◇",
+      "inhibited-notification": "◈",
+      "dnd-inhibited-none": "◌",
+      "dnd-inhibited-notification": "◉"
+    },
+    "tooltip": false,
+    "on-click": "swaync-client -t -sw",
+    "on-click-right": "swaync-client -d -sw",
+    "escape": true
+  }
+}

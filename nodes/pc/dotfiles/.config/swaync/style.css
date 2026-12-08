@@ -1,0 +1,28 @@
+/* swaync's own layout, with the eldritch palette:
+   abyss #0b1210  deep #111c19  surface #172622  teal #2f6f6a  tide #4fa39a
+   bone #d8cfb8  parchment #a39b84  gold #b8a24a  blood #8a2b2b */
+@import url("file:///etc/xdg/swaync/style.css");
+
+:root {
+  --cc-bg: rgba(11, 18, 16, 0.94);
+  --noti-border-color: rgba(184, 162, 74, 0.35);
+  --noti-bg: 17, 28, 25;
+  --noti-bg-alpha: 0.95;
+  --noti-bg-darker: rgb(11, 18, 16);
+  --noti-bg-hover: rgb(23, 38, 34);
+  --noti-bg-focus: rgba(47, 111, 106, 0.45);
+  --noti-close-bg: rgb(23, 38, 34);
+  --noti-close-bg-hover: rgb(138, 43, 43);
+  --text-color: rgb(216, 207, 184);
+  --text-color-disabled: rgb(163, 155, 132);
+  --bg-selected: rgb(47, 111, 106);
+  --border-radius: 8px;
+}
+
+* {
+  font-family: "JetBrainsMono Nerd Font", "Noto Sans", sans-serif;
+}
+
+.notification.critical {
+  border: 1px solid rgb(138, 43, 43);
+}

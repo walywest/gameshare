@@ -1,0 +1,81 @@
+* {
+  abyss: #0b1210f0;
+  deep: #111c19;
+  surface: #172622;
+  tide: #4fa39a;
+  bone: #d8cfb8;
+  parchment: #a39b84;
+  gold: #b8a24a;
+  blood: #8a2b2b;
+
+  background-color: transparent;
+  text-color: @bone;
+}
+
+window {
+  width: 640px;
+  background-color: @abyss;
+  border: 2px;
+  border-color: @gold;
+  border-radius: 8px;
+  padding: 16px;
+}
+
+mainbox {
+  spacing: 12px;
+  children: [ inputbar, listview ];
+}
+
+inputbar {
+  padding: 8px 12px;
+  spacing: 10px;
+  background-color: @deep;
+  border-radius: 6px;
+  children: [ prompt, entry ];
+}
+
+prompt {
+  text-color: @gold;
+}
+
+entry {
+  placeholder: "what do you seek…";
+  placeholder-color: @parchment;
+}
+
+listview {
+  lines: 9;
+  columns: 1;
+  spacing: 4px;
+  scrollbar: false;
+  fixed-height: false;
+}
+
+element {
+  padding: 6px 10px;
+  spacing: 10px;
+  border-radius: 4px;
+}
+
+element normal.normal,
+element alternate.normal {
+  text-color: @bone;
+}
+
+element selected.normal {
+  background-color: @surface;
+  text-color: @gold;
+}
+
+element normal.urgent,
+element selected.urgent {
+  text-color: @blood;
+}
+
+element-icon {
+  size: 22px;
+}
+
+element-text {
+  text-color: inherit;
+}
