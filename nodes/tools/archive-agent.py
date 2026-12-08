@@ -182,6 +182,7 @@ class Agent:
         self.items = items
         self.url = f"{a.nodes_url.rstrip('/')}/api/copies/{a.id}/report"
         self.D = shlex.quote(a.dest)
+        self.margin = None if a.margin_gib is None else int(a.margin_gib * GIB)
         self.prelude = (open(a.phone_prelude).read() if a.phone_prelude else PHONE_PRELUDE) \
             .replace("__SHARE__", SHARE).replace("__PHONE__", a.phone)
         self.want = {"paused": False, "limit": float(a.limit)}
@@ -409,8 +410,9 @@ class Agent:
             return
         if missing:
             self.event(f"{name}: not there, left out: {', '.join(missing)}")
-        # room first: wait, never fail, until the store can take it even uncompressed
-        need = size + MARGIN[it["store"]]
+        # room first: wait, never fail, until the store can take it (uncompressed, unless the
+        # item says how well it packs: "ratio"; games barely do)
+        need = int(size * float(it.get("ratio", 1.0))) + (self.margin if self.margin is not None else MARGIN[it["store"]])
         while True:
             free = self.free(it["store"])
             if free is not None and free >= need:
@@ -609,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host", default=socket.gethostname(), help="this machine's name on the page")
     ap.add_argument("--src-label", default="this PC")
     ap.add_argument("--dest-label", default="homelab .migration + phone")
+    ap.add_argument("--margin-gib", type=float, help="free space to leave on the store (default: 10 GiB homelab, 1 GiB phone)")
     ap.add_argument("items")
     a = ap.parse_args(argv)
     if not ID.match(a.id):
