@@ -32,11 +32,17 @@ Read this first if you pick the migration up in a new session. State as of 2026-
   user units `pc-essentials-boot` (essentials) and `pc-games` (games); a hidden `wsl.exe sleep infinity` keeps WSL up.
 - The stick: SanDisk Cruzer Blade, written and verified with the pc-stick ISO (gcroot `/nix/var/nix/gcroots/homelab-pc/pc-stick`).
 
+## Done (12:40)
+- Image built (3.9 GB, 747 packages). Games: FC 27 safe; Witcher via `games-copy.sh` (unit `pc-games-fast`).
+- run.sh rehearsed in QEMU with the real image, green: installed disk boots alone, CachyOS 7.3.8,
+  system running, no failed units. run.sh, watch.sh, dotfiles and items.json are on the homelab.
+- Chrome closed; `pc-browsers` re-sends the browser profiles once the essentials copy ends.
+
 ## Steps left (in order)
-1. Copies done: `journalctl --user -u pc-essentials-boot -u pc-games` in WSL shows every item "safe"
-   (also the page's Transfers).
-2. Image built: `/var/lib/homelab-pc/image.log` ends with "image ready".
-3. run.sh rehearsed in QEMU (on WSL, under /var/tmp/pc-rehearsal) and green.
+1. Copies done: `journalctl --user -u pc-essentials-boot -u pc-games-fast -u pc-browsers` in WSL shows
+   every item "safe" (also the page's Transfers).
+2. Preflight dry check on the homelab: `PC_SOURCE_ONLY=1` sources run.sh's functions; `plan` lists problems.
+3. Owner confirms right before arming (confirm-before-deleting).
 4. Arm: `ssh homelab 'echo armed > /var/lib/homelab-pc/mode'`.
 5. Owner: stick in the PC, reboot into the BIOS (Del): Secure Boot **Disabled**, Boot Option #1 = the SanDisk,
    F10. The stick boots, the homelab finds it and runs run.sh. Follow `ssh homelab tail -f /var/lib/homelab-pc/run.log`.
