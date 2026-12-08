@@ -277,8 +277,8 @@ class Agent:
         x = shlex.quote(it["name"])
         if it["store"] == "homelab":
             return f"mkdir -p {self.D} && zstd -T0 -3 -q -f -o {self.D}/{x}.tar.zst.part"
-        return self.phone(f'$RC mkdir "$REM" -q && zstd -T0 --adapt=min=3,max=12 -q -c | '
-                          f'$RC rcat "$REM/"{x}.tar.zst.part -q')
+        pack = "" if self.a.pack_here else "zstd -T0 --adapt=min=3,max=12 -q -c | "
+        return self.phone(f'$RC mkdir "$REM" -q && {pack}$RC rcat "$REM/"{x}.tar.zst.part -q')
 
     def check_script(self, it: dict) -> str:
         x = shlex.quote(it["name"])
@@ -341,6 +341,16 @@ class Agent:
         t = subprocess.Popen(tar, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.procs.append(t)
         r = self.popen(self.put_script(it), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # --pack-here: phone items are compressed on this machine (the homelab only relays)
+        z = None
+        if self.a.pack_here and it["store"] == "phone":
+            zc = [self.a.zstd, "-T0", "-3", "-q", "-c"]
+            if shutil_which("nice"):
+                zc = ["nice", "-n", "10"] + zc
+            z = subprocess.Popen(zc, stdin=subprocess.PIPE, stdout=r.stdin,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            self.procs.append(z)
+        sink = z.stdin if z else r.stdin
         errs: dict[str, list[str]] = {"tar": [], "put": []}
 
         def tail(name: str, stream) -> None:
@@ -371,12 +381,23 @@ class Agent:
                     due = t0 + (sent + len(chunk) - base) / (limit * MIB)
                     if due > time.time():
                         time.sleep(due - time.time())
-                r.stdin.write(chunk)
+                sink.write(chunk)
                 sent += len(chunk)
                 self.cur_sent = sent
+            if z:
+                z.stdin.close()
+                if z.wait():
+                    self.kill_all()
+                    raise ItemFailed(f"zstd here stopped (code {z.returncode})")
             r.stdin.close()
             rc_put, rc_tar = r.wait(), t.wait()
         except BrokenPipeError:
+            if z:
+                try:
+                    r.stdin.close()
+                except OSError:
+                    pass
+                z.wait()
             r.wait()
             t.kill()
             t.wait()
@@ -385,8 +406,8 @@ class Agent:
             self.kill_all()
             raise
         finally:
-            for p in (t, r):
-                if p in self.procs and p.poll() is not None:
+            for p in (t, r, z):
+                if p is not None and p in self.procs and p.poll() is not None:
                     self.procs.remove(p)
         time.sleep(0.2)  # the stderr readers catch up
         warn = [ln for ln in errs["tar"] if ln]
@@ -611,6 +632,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host", default=socket.gethostname(), help="this machine's name on the page")
     ap.add_argument("--src-label", default="this PC")
     ap.add_argument("--dest-label", default="homelab .migration + phone")
+    ap.add_argument("--pack-here", action="store_true",
+                    help="compress phone items on this machine, not on the homelab (it only relays them)")
+    ap.add_argument("--zstd", default="zstd", help="the zstd to use with --pack-here")
     ap.add_argument("--margin-gib", type=float, help="free space to leave on the store (default: 10 GiB homelab, 1 GiB phone)")
     ap.add_argument("items")
     a = ap.parse_args(argv)
