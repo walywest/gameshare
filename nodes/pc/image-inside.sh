@@ -99,7 +99,7 @@ arch-chroot "$R" mkinitcpio -P >/w/out/mkinitcpio.log 2>&1 || { tail -20 /w/out/
 # never raises it).
 units=
 for u in NetworkManager.service sshd.service systemd-timesyncd.service fstrim.timer \
-  nix-daemon.socket ananicy-cpp.service scx_loader.service; do
+  nix-daemon.socket ananicy-cpp.service scx_loader.service scx.service; do
   if [ -f "$R/usr/lib/systemd/system/$u" ]; then units="$units $u"; else say "no unit $u"; fi
 done
 [ -f "$R/usr/lib/systemd/system/scx_loader.service" ] &&
