@@ -56,8 +56,27 @@
         ./wifi-stick.nix
       ];
     };
+    # The stick that moves a PC to a new OS (pc-stick.nix); the homelab drives it.
+    pcStick = nixpkgs.lib.nixosSystem {
+      specialArgs =
+        args
+        // {
+          pcStick = {
+            id = env "HOMELAB_PC_ID" "pc-stick";
+            homelabKey = env "HOMELAB_PC_HOMELAB_KEY" "";
+            hostKey = let f = env "HOMELAB_PC_HOSTKEY_FILE" ""; in if f == "" then "" else builtins.readFile f;
+          };
+        };
+      modules = [
+        host
+        "${nixpkgs}/nixos/modules/installer/cd-dvd/installation-cd-minimal.nix"
+        ./common.nix
+        ./pc-stick.nix
+      ];
+    };
   in {
     packages.x86_64-linux = {
+      pc-stick = pcStick.config.system.build.isoImage;
       installer = installer.config.system.build.isoImage;
       follower = follower.config.system.build.toplevel;
       follower-disko = follower.config.system.build.diskoScript;
