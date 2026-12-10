@@ -44,6 +44,23 @@ class MainActivity : Activity() {
         status = text()
         vols = text()
         startBtn = button("Start") { toggle() }
+        button("Share a folder (read-only)") {
+            try {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER)
+            } catch (e: Exception) {
+                Toast.makeText(this, "No folder picker on this phone", Toast.LENGTH_LONG).show()
+            }
+        }
+        button("Stop sharing a folder") {
+            val list = Shares.list(this)
+            if (list.isEmpty()) {
+                Toast.makeText(this, "No folder is shared", Toast.LENGTH_SHORT).show()
+            } else {
+                AlertDialog.Builder(this).setTitle("Stop sharing")
+                    .setItems(list.map { it.name }.toTypedArray()) { _, i -> Shares.remove(this, list[i]); show() }
+                    .setNegativeButton("Cancel", null).show()
+            }
+        }
         col.addView(Switch(this).apply {
             text = "Start when the phone boots"
             isChecked = p.boot
@@ -77,8 +94,10 @@ class MainActivity : Activity() {
                 .setPositiveButton("Re-pair") { _, _ -> p.token = null; checkinNow() }
                 .setNegativeButton("Cancel", null).show()
         }
-        text("Only this app's own folders are lent. It has no permission to see your photos, downloads or other " +
-            "apps' files, and the homelab can't reach anything else on the phone.\n\n" +
+        text("Only this app's own folders are lent, plus the folders you share above. It has no permission to see " +
+            "your photos, downloads or other apps' files, and the homelab can't reach anything else on the phone.\n\n" +
+            "A shared folder is read-only: the homelab can copy from it, never change or delete it. Android doesn't " +
+            "let apps share the top of the storage or the Download folder itself; pick a folder inside them.\n\n" +
             "Uninstalling this app erases everything it stores: Android deletes an app's folders with it.\n\n" +
             "It stays plugged in: turn on Settings → Battery → More battery settings → Protect battery (stops at 85 %).\n\n" +
             "In App info → Battery, pick Unrestricted, or One UI may stop it.", 13f)
@@ -96,9 +115,9 @@ class MainActivity : Activity() {
             append(if (p.token == null) "\nNot paired yet" else "\nPaired")
             if (p.status.isNotEmpty()) append("\n${p.status}")
         }
-        vols.text = volumes(this).joinToString("\n") {
+        vols.text = (volumes(this).map {
             "${it.name}: lends ${gb(it.free())} (keeps ${gb(it.reserve)} free of ${gb(it.total())})"
-        }.ifEmpty { "No storage available" }
+        } + Shares.list(this).map { "shared/${it.name}: read-only" }).joinToString("\n").ifEmpty { "No storage available" }
         startBtn.text = if (on) "Stop" else "Start"
     }
 
@@ -114,7 +133,25 @@ class MainActivity : Activity() {
         ui.postDelayed({ show() }, 500)
     }
 
+    @Deprecated("the framework Activity's own result callback; this app has no androidx")
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        val tree = data?.data
+        if (req != PICK_FOLDER || res != RESULT_OK || tree == null) return
+        try {
+            Shares.add(this, tree)
+            Toast.makeText(this, "Shared, read-only", Toast.LENGTH_SHORT).show()
+        } catch (e: SecurityException) {
+            Toast.makeText(this, "Android didn't let the app keep that folder: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+        show()
+    }
+
     private fun checkinNow() {
         if (NodeService.running) startService(Intent(this, NodeService::class.java).setAction(NodeService.ACTION_CHECKIN))
+    }
+
+    companion object {
+        private const val PICK_FOLDER = 7
     }
 }

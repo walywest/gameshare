@@ -17,7 +17,7 @@ import java.util.Date
 import java.util.Locale
 
 const val PORT = 8800
-const val APP_VERSION = "1.0"
+const val APP_VERSION = "1.1"
 const val GB = 1L shl 30
 const val SD_KEEP = 1L shl 30
 val MASTER_RE = Regex("^[A-Za-z0-9.-]{1,100}(:[0-9]{1,5})?$")

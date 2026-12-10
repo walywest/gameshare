@@ -212,6 +212,7 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
 ## Phones as storage (`phone/`, 2026-12-08)
 The owner asked for an APK so their old Galaxy A72 lends storage to the homelab, isolated from their personal data.
 - **Isolation is the design:** no storage permission at all, so the app sees only `getExternalFilesDirs` (its own folder on the phone and on the SD card), and so does the homelab through it. `build.sh` fails unless the APK's permissions are exactly INTERNET, WAKE_LOCK, FOREGROUND_SERVICE(+_SPECIAL_USE), RECEIVE_BOOT_COMPLETED, POST_NOTIFICATIONS. Don't add a library that brings more.
+- **Shared folders** (2026-12-11, owner's ask): "Share a folder" grants one folder through the system folder picker (SAF, `ACTION_OPEN_DOCUMENT_TREE`, a persisted read grant), which needs no permission. `Shares.kt` serves each as `shared/<name>/`, **read-only** (`Dav.kt` refuses every write there with 403; `DavTest.sharedFolders`).
 - **The app:** a `specialUse` foreground service (no time limit, unlike `dataSync`) with a partial wake lock and a Wi-Fi lock. It serves WebDAV on :8800 and checks in every 60 s.
   - **Auth:** Bearer token, or Basic with it as password.
   - **Network:** private peers only, over wlan/eth, never mobile data.

@@ -195,6 +195,66 @@ class DavTest {
         assertTrue(req("PROPFIND", "/", mapOf("Depth" to "0")).text.contains("<D:quota-available-bytes>0</D:quota-available-bytes>"))
     }
 
+    /** A picked folder, as the phone's folder picker would give it, backed by a plain folder. */
+    class DirShare(override val name: String, private val dir: File) : Share {
+        private fun f(rel: List<String>) = if (rel.isEmpty()) dir else File(dir, rel.joinToString("/"))
+        private fun e(x: File) = Entry(x.name, x.isDirectory, if (x.isFile) x.length() else 0, x.lastModified())
+        override fun stat(rel: List<String>) = f(rel).takeIf { it.exists() }?.let { e(it) }
+        override fun list(rel: List<String>) = f(rel).listFiles()?.map { e(it) } ?: emptyList()
+        override fun open(rel: List<String>, from: Long) = f(rel).inputStream().also { it.skip(from) }
+    }
+
+    @Test
+    fun sharedFolders() {
+        val dcim = File(root, "DCIM").apply { mkdirs() }
+        File(dcim, "Camera").mkdir()
+        val data = ByteArray(1000) { (it * 3).toByte() }
+        File(dcim, "Camera/a b.jpg").writeBytes(data)
+        dav = Dav({ listOf(Volume("internal", internal, reserve)) }, { token }, { listOf(DirShare("DCIM", dcim)) })
+
+        val top = req("PROPFIND", "/", mapOf("Depth" to "1"))
+        assertTrue(top.text, top.text.contains("<D:href>/shared/</D:href>"))
+        assertTrue(req("GET", "/").text.contains("shared/"))
+        val sh = req("PROPFIND", "/shared/", mapOf("Depth" to "1"))
+        assertEquals(207, sh.code)
+        assertTrue(sh.text.contains("<D:href>/shared/DCIM/</D:href>"))
+        val cam = req("PROPFIND", "/shared/DCIM/Camera/", mapOf("Depth" to "1"))
+        assertTrue(cam.text, cam.text.contains("<D:href>/shared/DCIM/Camera/a%20b.jpg</D:href>"))
+        assertTrue(cam.text.contains("<D:getcontentlength>1000</D:getcontentlength>"))
+        assertEquals(1, Regex("<D:getcontentlength>").findAll(req("PROPFIND", "/shared/DCIM/Camera/a%20b.jpg", mapOf("Depth" to "1")).text).count())
+
+        assertArrayEquals(data, req("GET", "/shared/DCIM/Camera/a%20b.jpg").body)
+        val r = req("GET", "/shared/DCIM/Camera/a%20b.jpg", mapOf("Range" to "bytes=100-199"))
+        assertEquals(206, r.code)
+        assertEquals("bytes 100-199/1000", r.headers["content-range"])
+        assertArrayEquals(data.copyOfRange(100, 200), r.body)
+        assertEquals("1000", req("HEAD", "/shared/DCIM/Camera/a%20b.jpg").headers["content-length"])
+        assertEquals("a b.jpg\n", req("GET", "/shared/DCIM/Camera/").text)
+        assertEquals(404, req("GET", "/shared/DCIM/nope.jpg").code)
+        assertEquals(404, req("GET", "/shared/Other/x").code)
+
+        // read-only: nothing in there changes, and nothing moves out of it or into it
+        assertEquals(403, req("PUT", "/shared/DCIM/Camera/new.jpg", body = "x".toByteArray()).code)
+        assertEquals(403, req("PUT", "/shared/DCIM/Camera/a%20b.jpg", body = "x".toByteArray()).code)
+        assertEquals(403, req("DELETE", "/shared/DCIM/Camera/a%20b.jpg").code)
+        assertEquals(403, req("DELETE", "/shared/DCIM").code)
+        assertEquals(403, req("MKCOL", "/shared/DCIM/new").code)
+        assertEquals(403, req("MOVE", "/shared/DCIM/Camera/a%20b.jpg", mapOf("Destination" to "/internal/a.jpg")).code)
+        assertEquals(403, req("COPY", "/shared/DCIM/Camera/a%20b.jpg", mapOf("Destination" to "/internal/a.jpg")).code)
+        File(internal, "x.txt").writeText("x")
+        assertEquals(403, req("MOVE", "/internal/x.txt", mapOf("Destination" to "/shared/DCIM/x.txt")).code)
+        assertArrayEquals(data, File(dcim, "Camera/a b.jpg").readBytes())
+        assertEquals(listOf("Camera"), dcim.list()!!.toList())
+        assertTrue(File(internal, "x.txt").isFile)
+
+        // nothing outside the picked folder
+        for (p in listOf("/shared/DCIM/../../secret.txt", "/shared/DCIM/%2e%2e/secret.txt", "/shared/DCIM/..%2f..%2fsecret.txt")) {
+            val x = req("GET", p)
+            assertTrue("$p -> ${x.code}", x.code == 400 || x.code == 403)
+            assertFalse(x.text.contains("not lent"))
+        }
+    }
+
     @Test
     fun foldersMovesAndKeepAlive() {
         assertEquals(201, req("MKCOL", "/internal/d").code)

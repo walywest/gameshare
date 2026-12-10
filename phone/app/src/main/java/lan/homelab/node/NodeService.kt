@@ -40,7 +40,7 @@ class NodeService : Service() {
         wifi = getSystemService(WifiManager::class.java)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "homelab:node").apply { setReferenceCounted(false); acquire() }
         val p = Prefs(this)
-        val dav = Dav({ volumes(this) }, { p.token })
+        val dav = Dav({ volumes(this) }, { p.token }, { Shares.list(this) })
         dav.cleanPartials()
         server = try {
             DavServer(dav, PORT).also { it.start() }

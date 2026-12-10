@@ -33,12 +33,29 @@ class Volume(val name: String, val dir: File, val reserve: Long) {
     fun used(): Long = maxOf(0L, dir.totalSpace - dir.usableSpace)
 }
 
+/** One file or folder in a [Share]. */
+class Entry(val name: String, val dir: Boolean, val size: Long, val mtime: Long)
+
+/** A folder the owner picked on the phone to share, read-only. On the phone it's a folder they granted
+ *  through Android's folder picker (no storage permission); in the tests, a plain folder.
+ *  `rel` is the path inside it, already checked (no "", ".", "..", "/"). */
+interface Share {
+    val name: String
+    /** What's at rel, or null when nothing is. */
+    fun stat(rel: List<String>): Entry?
+    /** A folder's contents. */
+    fun list(rel: List<String>): List<Entry>
+    /** A file's bytes from `from` on. */
+    fun open(rel: List<String>, from: Long): InputStream
+}
+
 class HttpError(val code: Int, msg: String) : Exception(msg)
 
 /**
  * The WebDAV subset rclone's webdav backend uses (vendor "other"): OPTIONS, PROPFIND (Depth 0/1),
  * GET/HEAD with one Range, PUT (Content-Length or chunked, written to <volume>/.partial then renamed),
- * DELETE, MKCOL, MOVE and COPY. The share's top level holds one folder per volume (internal/, sd/).
+ * DELETE, MKCOL, MOVE and COPY. The share's top level holds one folder per volume (internal/, sd/), and
+ * shared/ with the folders the owner picked to share (read-only: GET, HEAD, PROPFIND; writes are 403).
  *
  * Every request needs the token: `Authorization: Bearer <token>`, or Basic with the token as the
  * password. Before pairing (no token yet) everything is 503. Peers outside the private ranges, or a
@@ -46,7 +63,8 @@ class HttpError(val code: Int, msg: String) : Exception(msg)
  *
  * Plain JVM (no android.*), so the tests run it without a phone.
  */
-class Dav(private val volumes: () -> List<Volume>, private val token: () -> String?) {
+class Dav(private val volumes: () -> List<Volume>, private val token: () -> String?,
+          private val shares: () -> List<Share> = { emptyList() }) {
     val chunkedPuts = AtomicInteger()
 
     /** Serves one connection until it closes (keep-alive). */
@@ -119,6 +137,12 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
     private sealed class Loc {
         object Root : Loc()
         class In(val vol: Volume, val rel: List<String>, val file: File) : Loc()  // rel empty: the volume's folder
+        object SharedRoot : Loc()                                                // shared/
+        class Shared(val share: Share, val rel: List<String>) : Loc()            // rel empty: the picked folder
+    }
+
+    private fun readOnly(l: Loc) {
+        if (l is Loc.SharedRoot || l is Loc.Shared) throw HttpError(403, "shared folders are read-only")
     }
 
     private fun locate(target: String): Loc {
@@ -135,6 +159,11 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
             }
         }
         if (segs.isEmpty()) return Loc.Root
+        if (segs[0] == SHARED) {
+            if (segs.size == 1) return Loc.SharedRoot
+            val sh = shares().firstOrNull { it.name == segs[1] } ?: throw HttpError(404, "no shared folder ${segs[1]}")
+            return Loc.Shared(sh, segs.drop(2))
+        }
         val vol = volumes().firstOrNull { it.name == segs[0] } ?: throw HttpError(404, "no volume ${segs[0]}")
         val rel = segs.drop(1)
         val file = if (rel.isEmpty()) vol.dir else File(vol.dir, rel.joinToString("/"))
@@ -150,6 +179,14 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
     private fun children(d: File): List<File> =
         d.listFiles()?.filter { it.name != PARTIAL }?.sortedBy { it.name } ?: emptyList()
 
+    private fun sharedHref(l: Loc.Shared, dir: Boolean): String =
+        "/$SHARED/" + encode(l.share.name) + l.rel.joinToString("") { "/" + encode(it) } + if (dir) "/" else ""
+
+    /** A shared folder's entries that a path can name (a provider could report odd names). */
+    private fun safeChildren(es: List<Entry>): List<Entry> =
+        es.filter { it.name.isNotEmpty() && it.name != "." && it.name != ".." && '/' !in it.name && '\u0000' !in it.name }
+            .sortedBy { it.name }
+
     // ── methods ──────────────────────────────────────────────────────────────
     private fun propfind(r: Req, out: OutputStream) {
         val deep = (r.headers["depth"]?.trim() ?: "infinity") != "0"
@@ -160,6 +197,22 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
                 val vols = volumes()
                 entry(sb, "/", "", true, 0, System.currentTimeMillis(), vols.sumOf { it.free() }, vols.sumOf { it.used() })
                 if (deep) for (v in vols) entry(sb, "/" + encode(v.name) + "/", v.name, true, 0, v.dir.lastModified(), v.free(), v.used())
+                if (deep && shares().isNotEmpty()) entry(sb, "/$SHARED/", SHARED, true, 0, System.currentTimeMillis(), null, null)
+            }
+            is Loc.SharedRoot -> {
+                entry(sb, "/$SHARED/", SHARED, true, 0, System.currentTimeMillis(), null, null)
+                if (deep) for (s in shares()) {
+                    val e = s.stat(emptyList()) ?: continue
+                    entry(sb, "/$SHARED/" + encode(s.name) + "/", s.name, true, 0, e.mtime, null, null)
+                }
+            }
+            is Loc.Shared -> {
+                val e = loc.share.stat(loc.rel) ?: throw HttpError(404, "not found")
+                val h = sharedHref(loc, e.dir)
+                entry(sb, h, loc.rel.lastOrNull() ?: loc.share.name, e.dir, e.size, e.mtime, null, null)
+                if (deep && e.dir) for (c in safeChildren(loc.share.list(loc.rel))) {
+                    entry(sb, h + encode(c.name) + if (c.dir) "/" else "", c.name, c.dir, c.size, c.mtime, null, null)
+                }
             }
             is Loc.In -> {
                 val f = loc.file
@@ -200,9 +253,13 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
 
     private fun get(r: Req, out: OutputStream, headOnly: Boolean) {
         val loc = locate(r.target)
-        if (loc is Loc.Root || (loc as Loc.In).file.isDirectory) {
-            val names = if (loc is Loc.In) children(loc.file).map { it.name + if (it.isDirectory) "/" else "" }
-            else volumes().map { it.name + "/" }
+        if (loc is Loc.Shared) return getShared(r, out, headOnly, loc)
+        if (loc is Loc.Root || loc is Loc.SharedRoot || (loc as Loc.In).file.isDirectory) {
+            val names = when (loc) {
+                is Loc.In -> children(loc.file).map { it.name + if (it.isDirectory) "/" else "" }
+                is Loc.SharedRoot -> shares().map { it.name + "/" }
+                else -> volumes().map { it.name + "/" } + if (shares().isNotEmpty()) listOf("$SHARED/") else emptyList()
+            }
             return reply(out, 200, names.joinToString("") { "$it\n" }, ok(r), headOnly = headOnly)
         }
         val f = loc.file
@@ -211,18 +268,36 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
         val mtime = f.lastModified()
         val hdrs = listOf("Accept-Ranges" to "bytes", "Last-Modified" to httpDate(mtime), "ETag" to etag(size, mtime),
             "Content-Type" to "application/octet-stream")
+        sendRange(r, out, headOnly, size, hdrs) { from -> FileInputStream(f).also { it.channel.position(from) } }
+    }
+
+    private fun getShared(r: Req, out: OutputStream, headOnly: Boolean, loc: Loc.Shared) {
+        val e = loc.share.stat(loc.rel) ?: throw HttpError(404, "not found")
+        if (e.dir) {
+            val names = safeChildren(loc.share.list(loc.rel)).map { it.name + if (it.dir) "/" else "" }
+            return reply(out, 200, names.joinToString("") { "$it\n" }, ok(r), headOnly = headOnly)
+        }
+        val hdrs = listOf("Accept-Ranges" to "bytes", "Last-Modified" to httpDate(e.mtime), "ETag" to etag(e.size, e.mtime),
+            "Content-Type" to "application/octet-stream")
+        sendRange(r, out, headOnly, e.size, hdrs) { from -> loc.share.open(loc.rel, from) }
+    }
+
+    /** The whole file, or the one range asked for. */
+    private fun sendRange(r: Req, out: OutputStream, headOnly: Boolean, size: Long, hdrs: List<Pair<String, String>>,
+                          open: (Long) -> InputStream) {
         val rg = range(r.headers["range"], size)
         val keep = ok(r)
         when {
-            rg == null -> sendFile(out, 200, f, 0, size, keep, headOnly, hdrs)
+            rg == null -> sendStream(out, 200, open, 0, size, keep, headOnly, hdrs)
             rg[0] < 0 -> reply(out, 416, "range not satisfiable", keep, listOf("Content-Range" to "bytes */$size"))
-            else -> sendFile(out, 206, f, rg[0], rg[1] - rg[0] + 1, keep, headOnly,
+            else -> sendStream(out, 206, open, rg[0], rg[1] - rg[0] + 1, keep, headOnly,
                 hdrs + ("Content-Range" to "bytes ${rg[0]}-${rg[1]}/$size"))
         }
     }
 
     private fun put(r: Req, out: OutputStream) {
-        val loc = locate(r.target) as? Loc.In ?: throw HttpError(405, "not a file")
+        val l = locate(r.target).also { readOnly(it) }
+        val loc = l as? Loc.In ?: throw HttpError(405, "not a file")
         if (loc.rel.isEmpty()) throw HttpError(405, "not a file")
         val f = loc.file
         val vol = loc.vol
@@ -266,7 +341,7 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
     }
 
     private fun delete(r: Req, out: OutputStream) {
-        val loc = locate(r.target) as? Loc.In ?: throw HttpError(403, "the volumes themselves can't be deleted")
+        val loc = locate(r.target).also { readOnly(it) } as? Loc.In ?: throw HttpError(403, "the volumes themselves can't be deleted")
         if (loc.rel.isEmpty()) throw HttpError(403, "the volumes themselves can't be deleted")
         val f = loc.file
         if (!f.exists()) throw HttpError(404, "not found")
@@ -275,7 +350,7 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
     }
 
     private fun mkcol(r: Req, out: OutputStream) {
-        val loc = locate(r.target)
+        val loc = locate(r.target).also { readOnly(it) }
         if (loc !is Loc.In || loc.rel.isEmpty()) throw HttpError(405, "already there")
         if (r.body is Chunked || (r.body.length ?: 0L) > 0L) throw HttpError(415, "MKCOL takes no body")
         if (loc.file.exists()) throw HttpError(405, "already there")
@@ -285,9 +360,9 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
     }
 
     private fun moveOrCopy(r: Req, out: OutputStream, move: Boolean) {
-        val src = locate(r.target) as? Loc.In ?: throw HttpError(403, "the top level can't be moved")
+        val src = locate(r.target).also { readOnly(it) } as? Loc.In ?: throw HttpError(403, "the top level can't be moved")
         if (src.rel.isEmpty()) throw HttpError(403, "a volume itself can't be moved")
-        val dst = locate(r.headers["destination"] ?: throw HttpError(400, "no Destination")) as? Loc.In
+        val dst = locate(r.headers["destination"] ?: throw HttpError(400, "no Destination")).also { readOnly(it) } as? Loc.In
             ?: throw HttpError(403, "not a place for files")
         if (dst.rel.isEmpty()) throw HttpError(403, "not a place for files")
         if (!src.file.exists()) throw HttpError(404, "not found")
@@ -327,12 +402,11 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
         if (body != null && !headOnly) out.write(body)
     }
 
-    private fun sendFile(out: OutputStream, code: Int, f: File, from: Long, len: Long, keep: Boolean, headOnly: Boolean,
-                         hdrs: List<Pair<String, String>>) {
+    private fun sendStream(out: OutputStream, code: Int, open: (Long) -> InputStream, from: Long, len: Long, keep: Boolean,
+                           headOnly: Boolean, hdrs: List<Pair<String, String>>) {
         head(out, code, len, keep, hdrs)
         if (headOnly) return
-        FileInputStream(f).use { inp ->
-            inp.channel.position(from)
+        open(from).use { inp ->
             val buf = ByteArray(1 shl 18)
             var left = len
             while (left > 0) {
@@ -356,6 +430,7 @@ class Dav(private val volumes: () -> List<Volume>, private val token: () -> Stri
 
     companion object {
         const val PARTIAL = ".partial"
+        const val SHARED = "shared"
         const val ALLOW = "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY"
         private const val CHECK_EVERY = 16L shl 20
         private val REASONS = mapOf(
