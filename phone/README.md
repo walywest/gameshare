@@ -5,7 +5,7 @@ An app that lends an old phone's storage to the homelab: its own folders on the 
 ## Install
 
 1. Get the APK into the share as `Phone/homelab-node.apk`.
-2. On the phone's browser, open `http://192.168.1.11:8080/dl?path=Phone/homelab-node.apk` and install it. Allow "Install unknown apps" for the browser when asked.
+2. On the homelab page press **Phone app** and scan the QR code with the phone's camera, or open `192.168.1.11:8080/app` in the phone's browser. Install it, allowing "Install unknown apps" for the browser when asked. In the app, tap **Allow automatic updates** once.
 3. Open **Homelab node** and press **Start**. It pairs on its first check-in; the phone then shows up on the page under Followers → Phones.
 4. In App info → Battery, pick **Unrestricted**, or One UI may stop it.
 5. Settings → Battery → More battery settings → turn on **Protect battery**. It stops charging at 85 %, which matters for a phone that stays plugged in.

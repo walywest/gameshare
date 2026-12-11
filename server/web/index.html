@@ -116,6 +116,23 @@ a.btn { display: inline-block; font-size: 13px; padding: 3px 9px; border-radius:
 button.danger { color: var(--bad); border-color: var(--bad); }
 section.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
 h3 { font-size: 14px; margin: 16px 0 0; }
+.sec-head { display: flex; align-items: center; gap: 12px; margin-top: 16px; }
+.sec-head h3 { margin: 0; }
+dialog.dlg { border: 1px solid var(--border); border-radius: 16px; background: var(--panel); color: var(--text);
+  padding: 18px 20px 20px; width: min(380px, calc(100% - 32px)); box-shadow: 0 24px 70px rgba(0, 0, 0, .4); }
+dialog.dlg::backdrop { background: rgba(10, 12, 16, .55); backdrop-filter: blur(4px); }
+.dlg-head { display: flex; align-items: center; gap: 8px; }
+.dlg-head b { font-size: 16px; }
+.dlg-head button { margin-left: auto; }
+.qr { width: 236px; height: 236px; margin: 18px auto 10px; border-radius: 14px; overflow: hidden; background: #fff;
+  box-shadow: 0 0 0 1px var(--border), 0 8px 24px rgba(0, 0, 0, .15); }
+.qr svg { width: 100%; height: 100%; display: block; }
+.shortlink { display: block; text-align: center; font: 600 19px ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  color: var(--accent); margin: 4px 0 0; user-select: all; overflow-wrap: anywhere; text-decoration: none; }
+.bigbtn { display: block; text-align: center; background: var(--accent); color: var(--accent-text); font-weight: 600;
+  font-size: 18px; padding: 16px; border-radius: 14px; text-decoration: none; margin: 18px 0 10px; }
+ol.steps { margin: 16px 0 0; padding-left: 22px; font-size: 14px; line-height: 1.5; }
+ol.steps li { margin: 5px 0; }
 .nx-files { display: grid; grid-template-columns: 230px 1fr; gap: 12px; margin-top: 10px; }
 .nx-list { max-height: 520px; overflow: auto; border: 1px solid var(--border); border-radius: 7px; font-size: 13px; }
 .nx-list a { display: block; padding: 5px 8px; color: var(--text); text-decoration: none; overflow-wrap: anywhere; cursor: pointer; }
@@ -143,6 +160,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <a href="#/followers" data-page="followers"><span class="ic"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="9" height="7" rx="1.5"/><rect x="13" y="13" width="9" height="7" rx="1.5"/><path d="M6.5 11v4.5H13M17.5 13V8.5H11"/></svg></span>Followers<span class="count" id="nc-followers"></span></a>
     <a href="#/services" data-page="services"><span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg></span>Services<span class="count" id="nc-services"></span></a>
     <a href="#/nixos" data-page="nixos"><span class="ic"><svg viewBox="0 0 24 24"><path d="M12 2v20M3.3 7l17.4 10M3.3 17 20.7 7M9 3.5l3 2 3-2M9 20.5l3-2 3 2"/></svg></span>NixOS<span class="count" id="nc-nixos"></span></a>
+    <a role="button" tabindex="0" data-phapp="1" style="cursor:pointer"><span class="ic"><svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></svg></span>Phone app</a>
   </nav>
   <div class="side-foot">
     <span class="meta" id="meta">connecting…</span>
@@ -241,7 +259,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <pre id="nd-log" hidden></pre>
     <h3>Machines</h3>
     <div id="nd-nodes"></div>
-    <h3>Phones</h3>
+    <div class="sec-head"><h3>Phones</h3><button class="small primary" data-phapp="1">Get the phone app</button></div>
     <div id="nd-phones"></div>
   </section>
 
@@ -315,6 +333,11 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
   </section>
 </main>
 </div>
+<dialog id="ph-dlg" class="dlg">
+  <div class="dlg-head"><b>Homelab node for Android</b><span class="meta" id="ph-ver"></span>
+    <button class="small" id="ph-close" aria-label="Close">✕</button></div>
+  <div id="ph-body"></div>
+</dialog>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -332,6 +355,150 @@ async function api(method, path, body) {
   return data;
 }
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+// --- qr: a QR code of a short text (byte mode, error correction M, versions 1-10), after Nayuki's reference
+// encoder. No library: the page loads nothing from outside. server/web/qr-check.sh decodes it with zbarimg.
+function qrMatrix(text) {
+  const data = Array.from(new TextEncoder().encode(text));
+  const ECC = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26], BLOCKS = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5];  // per version, level M
+  const mul = (x, y) => { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; };
+  const rawModules = v => { let r = (16 * v + 128) * v + 64; if (v >= 2) { const a = Math.floor(v / 7) + 2; r -= (25 * a - 10) * a - 55; if (v >= 7) r -= 36; } return r; };
+  const dataCw = v => Math.floor(rawModules(v) / 8) - ECC[v] * BLOCKS[v];
+  const ccBits = v => v < 10 ? 8 : 16;
+  let ver = 1;
+  while (4 + ccBits(ver) + data.length * 8 > dataCw(ver) * 8) if (++ver > 10) throw new Error("too long for a QR code here");
+  // the data codewords
+  const bits = [], push = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  push(4, 4); push(data.length, ccBits(ver)); data.forEach(b => push(b, 8));
+  const cap = dataCw(ver) * 8;
+  push(0, Math.min(4, cap - bits.length)); push(0, (8 - bits.length % 8) % 8);
+  for (let p = 0xEC; bits.length < cap; p ^= 0xEC ^ 0x11) push(p, 8);
+  const cw = [];
+  for (let i = 0; i < bits.length; i += 8) cw.push(bits.slice(i, i + 8).reduce((a, b) => a << 1 | b, 0));
+  // Reed-Solomon per block, then interleaved
+  const deg = ECC[ver], nb = BLOCKS[ver], div = new Array(deg).fill(0);
+  div[deg - 1] = 1;
+  for (let i = 0, root = 1; i < deg; i++, root = mul(root, 2))
+    for (let j = 0; j < deg; j++) { div[j] = mul(div[j], root); if (j + 1 < deg) div[j] ^= div[j + 1]; }
+  const rem = d => { const r = new Array(deg).fill(0); for (const b of d) { const f = b ^ r.shift(); r.push(0); div.forEach((c, i) => { r[i] ^= mul(c, f); }); } return r; };
+  const raw = Math.floor(rawModules(ver) / 8), nShort = nb - raw % nb, shortLen = Math.floor(raw / nb), blocks = [];
+  for (let i = 0, k = 0; i < nb; i++) {
+    const d = cw.slice(k, k + shortLen - deg + (i < nShort ? 0 : 1));
+    k += d.length;
+    const e = rem(d);
+    if (i < nShort) d.push(0);
+    blocks.push(d.concat(e));
+  }
+  const all = [];
+  for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== shortLen - deg || j >= nShort) all.push(b[i]); });
+  // function patterns
+  const n = ver * 4 + 17, m = [], fn = [];
+  for (let y = 0; y < n; y++) { m.push(new Array(n).fill(false)); fn.push(new Array(n).fill(false)); }
+  const set = (x, y, d) => { m[y][x] = d; fn[y][x] = true; };
+  for (let i = 0; i < n; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  for (const [cx, cy] of [[3, 3], [n - 4, 3], [3, n - 4]])
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const x = cx + dx, y = cy + dy, dist = Math.max(Math.abs(dx), Math.abs(dy));
+      if (x >= 0 && x < n && y >= 0 && y < n) set(x, y, dist !== 2 && dist !== 4);
+    }
+  if (ver > 1) {
+    const na = Math.floor(ver / 7) + 2, step = Math.ceil((ver * 4 + 4) / (na * 2 - 2)) * 2, pos = [6];
+    for (let p = n - 7; pos.length < na; p -= step) pos.splice(1, 0, p);
+    pos.forEach((ax, i) => pos.forEach((ay, j) => {
+      if ((i === 0 && j === 0) || (i === 0 && j === na - 1) || (i === na - 1 && j === 0)) return;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+    }));
+  }
+  const format = mask => {  // level M is 00
+    let r = mask;
+    for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537);
+    const b = ((mask << 10) | r) ^ 0x5412, bit = i => ((b >>> i) & 1) === 1;
+    for (let i = 0; i <= 5; i++) set(8, i, bit(i));
+    set(8, 7, bit(6)); set(8, 8, bit(7)); set(7, 8, bit(8));
+    for (let i = 9; i < 15; i++) set(14 - i, 8, bit(i));
+    for (let i = 0; i < 8; i++) set(n - 1 - i, 8, bit(i));
+    for (let i = 8; i < 15; i++) set(8, n - 15 + i, bit(i));
+    set(8, n - 8, true);
+  };
+  format(0);
+  if (ver >= 7) {
+    let r = ver;
+    for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25);
+    const b = (ver << 12) | r;
+    for (let i = 0; i < 18; i++) { const d = ((b >>> i) & 1) === 1, a = n - 11 + i % 3, c = Math.floor(i / 3); set(a, c, d); set(c, a, d); }
+  }
+  // the codewords, in the zigzag
+  let k = 0;
+  for (let right = n - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let v = 0; v < n; v++) for (let j = 0; j < 2; j++) {
+      const x = right - j, y = ((right + 1) & 2) === 0 ? n - 1 - v : v;
+      if (!fn[y][x] && k < all.length * 8) { m[y][x] = ((all[k >>> 3] >>> (7 - (k & 7))) & 1) === 1; k++; }
+    }
+  }
+  // the mask with the lowest penalty (runs, 2x2 blocks, balance)
+  const MASKS = [(x, y) => (x + y) % 2, (x, y) => y % 2, (x, y) => x % 3, (x, y) => (x + y) % 3,
+    (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2, (x, y) => x * y % 2 + x * y % 3,
+    (x, y) => (x * y % 2 + x * y % 3) % 2, (x, y) => ((x + y) % 2 + x * y % 3) % 2];
+  const flip = q => { for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (!fn[y][x] && MASKS[q](x, y) === 0) m[y][x] = !m[y][x]; };
+  const penalty = () => {
+    let p = 0, dark = 0;
+    for (let a = 0; a < n; a++) for (const row of [true, false]) {
+      let run = 0, prev = null;
+      for (let b = 0; b < n; b++) {
+        const c = row ? m[a][b] : m[b][a];
+        if (c === prev) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else { run = 1; prev = c; }
+      }
+    }
+    for (let y = 0; y < n - 1; y++) for (let x = 0; x < n - 1; x++) {
+      const c = m[y][x];
+      if (c === m[y][x + 1] && c === m[y + 1][x] && c === m[y + 1][x + 1]) p += 3;
+    }
+    for (const r of m) for (const c of r) if (c) dark++;
+    return p + (Math.ceil(Math.abs(dark * 20 - n * n * 10) / (n * n)) - 1) * 10;
+  };
+  let best = 0, bestP = Infinity;
+  for (let q = 0; q < 8; q++) { flip(q); format(q); const pq = penalty(); if (pq < bestP) { best = q; bestP = pq; } flip(q); }
+  flip(best); format(best);
+  return m;
+}
+function qrSVG(text) {
+  const m = qrMatrix(text), n = m.length;
+  let d = "";
+  m.forEach((r, y) => r.forEach((c, x) => { if (c) d += `M${x},${y}h1v1h-1z`; }));
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 ${n + 8} ${n + 8}" shape-rendering="crispEdges">` +
+    `<rect x="-4" y="-4" width="${n + 8}" height="${n + 8}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
+}
+// --- /qr
+
+// The phone app (phone/): /app is its short link. The dialog shows it as a QR code to scan with the phone's
+// camera, or, opened on the phone itself, as one big Install button.
+let ndMaster = null;  // the homelab's address as the LAN sees it (nodes service), for a page opened as localhost
+function phoneAppURL() {
+  const loop = /^(localhost|127\.|\[::1\]$)/.test(location.hostname);
+  return `http://${loop && ndMaster ? ndMaster : location.host}/app`;
+}
+async function showPhoneApp() {
+  const url = phoneAppURL(), onPhone = /Android/i.test(navigator.userAgent);
+  $("ph-body").innerHTML = (onPhone
+      ? `<a class="bigbtn" href="/app">Install the app</a>`
+      : `<div class="qr">${qrSVG(url)}</div><div class="meta" style="text-align:center">Point the phone's camera at it, or type</div>`) +
+    `<div class="shortlink">${esc(url.replace(/^http:\/\//, ""))}</div>
+    <ol class="steps">
+      <li>${onPhone ? "Tap it" : "Open it"} and install. If Android asks, allow installing from the browser.</li>
+      <li>In the app, tap <b>Allow automatic updates</b> and turn on <b>Allow from this source</b>. Updates then install themselves.</li>
+      <li>Press <b>Start</b>. To lend a folder you already have, like photos: <b>Share a folder</b> (read-only).</li>
+    </ol>`;
+  $("ph-ver").textContent = "";
+  $("ph-dlg").showModal();
+  try {
+    const r = await fetch("/dl?path=Phone/homelab-node.json", { cache: "no-store" });
+    if (r.ok) $("ph-ver").textContent = "· version " + (await r.json()).versionName;
+  } catch { /* no version file: the dialog works without it */ }
+}
+$("ph-close").onclick = () => $("ph-dlg").close();
+$("ph-dlg").addEventListener("click", e => { if (e.target === $("ph-dlg")) $("ph-dlg").close(); });  // a click on the backdrop
+document.addEventListener("click", e => { if (e.target.closest("[data-phapp]")) showPhoneApp(); });
 function bytes(n) {
   if (!n) return "0 B";
   const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
@@ -1454,6 +1621,7 @@ async function loadNodes() {
     ndBusy = false; return;
   }
   const im = d.image, cache = d.cache;
+  ndMaster = d.master || null;
   $("nd-facts").textContent = `Followers find the homelab at ${d.master} · package cache ${cache.state}` +
     (cache.state === "running" ? ` (${cache.paths} paths open to followers)` : cache.error ? `: ${cache.error}` : "") +
     ` · /nix ${bytes(d.free)} free` + (d.building ? ` · building ${d.building}` : "");
@@ -1565,8 +1733,7 @@ async function loadNodes() {
         p.lastSeen ? `heard from ${ago(p.lastSeen * 1000)} ago` : ""].filter(Boolean).join(" · "))}</div>
       ${(p.volumes || []).map(v => `<div class="facts">${esc(v.name)}: ${bytes(v.free)} lent, of ${bytes(v.total)}</div>
         ${v.total ? `<div class="minibar"><div style="width:${(100 * (v.total - v.free) / v.total).toFixed(1)}%"></div></div>` : ""}`).join("")}
-    </div>`).join("") : `<div class="empty">No phones yet. On the phone, open this page's address with
-      <code>/dl?path=Phone/homelab-node.apk</code>, install it (allow installing from the browser) and press Start.</div>`;
+    </div>`).join("") : `<div class="empty">No phones yet. <button class="small primary" data-phapp="1">Get the phone app</button></div>`;
 
   renderNodeDownloads();
   renderCopies();

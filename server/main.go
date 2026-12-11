@@ -380,7 +380,11 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 	fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start)
 	defer track(&transfer{Kind: "download", Path: shareRel(target), Client: clientOf(r), Size: info.Size(), Start: start, pos: filePos(f)})()
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": info.Name()}))
-	w.Header().Set("Content-Type", "application/octet-stream")
+	if strings.EqualFold(filepath.Ext(info.Name()), ".apk") {
+		w.Header().Set("Content-Type", apkType) // so Android's browser offers to install it once downloaded
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
 	w.Header().Set("ETag", fmt.Sprintf(`"%d-%d"`, info.Size(), info.ModTime().UnixMilli()))
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
@@ -516,6 +520,7 @@ func main() {
 	mux.HandleFunc("POST /api/reconcile", handleReconcile)
 	mux.HandleFunc("/svc/{name}/", handleProxy)
 	mux.HandleFunc("GET /{$}", handlePage)
+	mux.HandleFunc("GET /app", handleApp)
 	if cdRepo = os.Getenv("GAMESHARE_CD"); cdRepo != "" {
 		if g := os.Getenv("GAMESHARE_GO"); g != "" {
 			goBin = g
