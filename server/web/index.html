@@ -116,6 +116,8 @@ a.btn { display: inline-block; font-size: 13px; padding: 3px 9px; border-radius:
 button.danger { color: var(--bad); border-color: var(--bad); }
 section.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
 h3 { font-size: 14px; margin: 16px 0 0; }
+.phbrowse { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.phbrowse .phbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .sec-head { display: flex; align-items: center; gap: 12px; margin-top: 16px; }
 .sec-head h3 { margin: 0; }
 dialog.dlg { border: 1px solid var(--border); border-radius: 16px; background: var(--panel); color: var(--text);
@@ -1722,24 +1724,74 @@ async function loadNodes() {
     </div>`;
   }).join("") : `<div class="empty">No machines yet. Boot one from the stick: it shows up here while it installs.</div>`;
 
-  // phones (phone/): they lend their app's own folders over WebDAV
-  $("nd-phones").innerHTML = (d.phones || []).length ? d.phones.map(p => `<div class="card"><div class="card-head">
-      <span class="name">${esc(p.name)}</span> <span class="meta">${esc(p.model || "")}</span>
-      <span class="badge ${p.state === "online" ? "s-ok" : "s-bad"}">${esc(p.state)}</span>
-      ${p.repair ? `<span class="badge s-warn">Re-pair allowed</span>` : `<button class="small" data-phrepair="${esc(p.name)}">Re-pair</button>`}
-      <button class="small danger" data-phforget="${esc(p.name)}">Forget</button></div>
-      <div class="facts">${esc([`${p.ip}:${p.port}`, p.android ? "Android " + p.android : "",
-        p.battery != null ? `battery ${p.battery}%${p.charging ? ", charging" : ""}` : "",
-        p.lastSeen ? `heard from ${ago(p.lastSeen * 1000)} ago` : ""].filter(Boolean).join(" · "))}</div>
-      ${(p.volumes || []).map(v => `<div class="facts">${esc(v.name)}: ${bytes(v.free)} lent, of ${bytes(v.total)}</div>
-        ${v.total ? `<div class="minibar"><div style="width:${(100 * (v.total - v.free) / v.total).toFixed(1)}%"></div></div>` : ""}`).join("")}
-    </div>`).join("") : `<div class="empty">No phones yet. <button class="small primary" data-phapp="1">Get the phone app</button></div>`;
-
+  renderPhones();
   renderNodeDownloads();
   renderCopies();
   ndBusy = im.state === "building" || (ndWrite && ndWrite.state === "running") ||
     d.nodes.some(n => ndInstalling.includes(n.state)) || cpPending;
 }
+
+// phones (phone/): they lend their app's own folders over WebDAV, and the folders shared on them (read-only).
+// "Files" browses one through the nodes service, which holds its key: folders open here, files and whole
+// folders (.zip) download straight to this computer.
+let phFiles = null;  // {name, segs, entries, err}: the phone whose files are open, and where
+function renderPhones() {
+  const phones = ndStatus ? ndStatus.phones || [] : [];
+  $("nd-phones").innerHTML = phones.length ? phones.map(p => `<div class="card"><div class="card-head">
+      <span class="name">${esc(p.name)}</span> <span class="meta">${esc(p.model || "")}</span>
+      <span class="badge ${p.state === "online" ? "s-ok" : "s-bad"}">${esc(p.state)}</span>
+      <button class="small ${phFiles && phFiles.name === p.name ? "" : "primary"}" data-phfiles="${esc(p.name)}">${phFiles && phFiles.name === p.name ? "Close files" : "Files"}</button>
+      ${p.repair ? `<span class="badge s-warn">Re-pair allowed</span>` : `<button class="small" data-phrepair="${esc(p.name)}">Re-pair</button>`}
+      <button class="small danger" data-phforget="${esc(p.name)}">Forget</button></div>
+      <div class="facts">${esc([`${p.ip}:${p.port}`, p.android ? "Android " + p.android : "", p.app ? "app " + p.app : "",
+        p.battery != null ? `battery ${p.battery}%${p.charging ? ", charging" : ""}` : "",
+        p.lastSeen ? `heard from ${ago(p.lastSeen * 1000)} ago` : ""].filter(Boolean).join(" · "))}</div>
+      ${(p.volumes || []).map(v => `<div class="facts">${esc(v.name)}: ${bytes(v.free)} lent, of ${bytes(v.total)}</div>
+        ${v.total ? `<div class="minibar"><div style="width:${(100 * (v.total - v.free) / v.total).toFixed(1)}%"></div></div>` : ""}`).join("")}
+      ${phFiles && phFiles.name === p.name ? phFilesHTML() : ""}
+    </div>`).join("") : `<div class="empty">No phones yet. <button class="small primary" data-phapp="1">Get the phone app</button></div>`;
+}
+const phEnc = segs => segs.map(encodeURIComponent).join("/");
+function phFilesHTML() {
+  const f = phFiles, base = `${ND}/api/phones/${encodeURIComponent(f.name)}`;
+  const NOTE = { internal: "the app's own folder: what the phone lends", shared: "the folders you shared on the phone (read-only)" };
+  const crumbs = [`<a class="crumb" data-phgo="">${esc(f.name)}</a>`].concat(f.segs.map((s, i) =>
+    `<a class="crumb" data-phgo="${esc(phEnc(f.segs.slice(0, i + 1)))}">${esc(s)}</a>`)).join(`<span class="sep">/</span>`);
+  let body;
+  if (f.err) body = `<div class="msg err">${esc(f.err)}</div>`;
+  else if (!f.entries) body = `<div class="meta" style="margin-top:8px">Asking the phone…</div>`;
+  else if (!f.entries.length) body = `<div class="empty" style="margin-top:8px">${f.segs.join("/") === "shared"
+    ? "No shared folders: on the phone, press Share a folder in the app." : "This folder is empty."}</div>`;
+  else body = `<table class="list"><tr><th>Name</th><th class="num opt">Modified</th><th class="num">Size</th><th></th></tr>${
+    f.entries.map(e => {
+      const p = phEnc(f.segs.concat(e.name));
+      return `<tr><td class="name"><span class="icon">${e.dir ? "▸" : "·"}</span>${e.dir
+          ? `<a class="dir" data-phgo="${esc(p)}">${esc(e.name)}</a>${!f.segs.length && NOTE[e.name] ? ` <span class="meta">${NOTE[e.name]}</span>` : ""}`
+          : esc(e.name)}</td>
+        <td class="num opt">${e.mtime ? new Date(e.mtime * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""}</td>
+        <td class="num">${e.dir ? "" : bytes(e.size)}</td>
+        <td class="act"><a class="btn" href="${base}/${e.dir ? "zip" : "file"}/${esc(p)}" download>${e.dir ? "Download .zip" : "Download"}</a></td></tr>`;
+    }).join("")}</table>`;
+  return `<div class="phbrowse"><div class="phbar"><div class="crumbs">${crumbs}</div>${f.segs.length && f.entries && f.entries.length
+    ? `<a class="btn" href="${base}/zip/${esc(phEnc(f.segs))}" download>Download this folder (.zip)</a>` : ""}</div>${body}</div>`;
+}
+async function phOpen(name, segs) {
+  phFiles = { name, segs, entries: null, err: null };
+  renderPhones();
+  const here = () => phFiles && phFiles.name === name && phFiles.segs.join("/") === segs.join("/");
+  try {
+    const r = await api("GET", `${ND}/api/phones/${encodeURIComponent(name)}/ls/${phEnc(segs)}`);
+    if (here()) phFiles.entries = r.entries;
+  } catch (e) { if (here()) phFiles.err = e.message; }
+  renderPhones();
+}
+document.addEventListener("click", e => {
+  const go = e.target.closest("[data-phgo]");
+  if (go && phFiles) return phOpen(phFiles.name, go.dataset.phgo ? go.dataset.phgo.split("/").map(decodeURIComponent) : []);
+  const fb = e.target.closest("[data-phfiles]");
+  if (!fb) return;
+  if (phFiles && phFiles.name === fb.dataset.phfiles) { phFiles = null; renderPhones(); } else phOpen(fb.dataset.phfiles, []);
+});
 
 $("nodes").addEventListener("click", async e => {
   const b = e.target.closest("button");

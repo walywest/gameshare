@@ -749,6 +749,16 @@ class App:
             del self.phones[pid]
             self._save_phones()
 
+    def phone_target(self, name: str) -> tuple[str, str]:
+        """Where a phone's WebDAV is, and its token, for reading its files (phonefs). The token stays here."""
+        with self.lock:
+            _, p = self._phone(name)
+            if not p.get("token"):
+                raise Refused(f"{name} isn't paired")
+            if time.time() - (p.get("lastSeen") or 0) > PHONE_OFFLINE_S:
+                raise Refused(f"{name} is offline: start the app on the phone")
+            return f"http://{p['ip']}:{p['port']}", p["token"]
+
     @staticmethod
     def _phone_view(p: dict, now: float) -> dict:
         v = {k: p.get(k) for k in ("name", "model", "android", "app", "ip", "port", "battery", "charging",

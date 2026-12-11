@@ -13,6 +13,7 @@ An app that lends an old phone's storage to the homelab: its own folders on the 
 ## What it can see
 
 - **Its own folders only:** `Android/data/lan.homelab.node/files` on internal storage and on the SD card.
+- **On the homelab page:** Followers → Phones → **Files** browses what the phone lends and shares; files download to the computer you're on, folders as a .zip.
 - **Folders you pick, read-only:** "Share a folder" opens Android's folder picker; the one folder you pick (and what's in it) is served under `shared/<name>/`. GET, HEAD and PROPFIND only: PUT, DELETE, MKCOL, MOVE and COPY into or out of it get 403. Android keeps the grant until "Stop sharing a folder". It refuses the top of the storage and `Download` itself; a folder inside them works.
 - **No storage permission at all.** Android 11+ then keeps it out of the photos, downloads and other apps' files, and keeps other apps out of its folders.
 - **The permission list** is exactly `INTERNET`, `WAKE_LOCK`, `FOREGROUND_SERVICE(_SPECIAL_USE)`, `RECEIVE_BOOT_COMPLETED`, `POST_NOTIFICATIONS`, and for updating itself `REQUEST_INSTALL_PACKAGES` and `UPDATE_PACKAGES_WITHOUT_USER_ACTION`. `build.sh` fails if the APK asks for anything else.

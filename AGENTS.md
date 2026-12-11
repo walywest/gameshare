@@ -57,6 +57,7 @@ modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/s
   nodesvc/service.py  image build, the machines' registry and states (hello, progress, cancel, retry, forget)
   nodesvc/builds.py   one nix build at a time; GC roots under <share>/.nodes/roots
   nodesvc/cache.py    harmonia on a private unix socket; /cache/ lets through only the roots' closures
+  nodesvc/phonefs.py  a phone's files for the page, read-only (list, one file, a folder as a zip)
   tests/           unittest with a fake nix, nix-store and lsblk
 phone/             Homelab node, an Android app (Kotlin, no libraries): a phone lends its app's own folders over WebDAV
   app/src/main/java/lan/homelab/node/Dav.kt  the WebDAV subset rclone uses (plain JVM; DavTest runs it)
@@ -229,6 +230,7 @@ The owner asked for an APK so their old Galaxy A72 lends storage to the homelab,
 - **The release key** is outside the repo, in `~/.local/share/homelab-phone/` on the WSL machine. Losing it means an update can't install over the app, and uninstalling erases the phone's stored data.
 - **The APK on the box:** `<share>/Phone/homelab-node.apk`. Its short link is **`/app`** (`web.go`: a redirect to `/dl`, which serves `.apk` as `application/vnd.android.package-archive` so Android offers to install it). The page's **Phone app** (sidebar, and Followers → Phones) opens a dialog with that link as a QR code to scan with the phone's camera, or one big Install button when opened on Android. The QR encoder is vanilla JS in `index.html` (no library); `server/web/qr-check.sh` decodes its output with zbarimg for versions 1–10.
 - **Tested on an Android 14 emulator** (2026-12-11, API 34 `default` image, KVM; a fake homelab answering hello and `/dl`): the folder picker grant and `shared/` over WebDAV (listing, full and ranged reads match, every write 403), and self-update 1.2 → test build → 1.3 with no tap in ~4 s, the service back after it and the share kept.
+- **Browsing a phone from the page** (2026-12-11, owner's ask): **Files** on a phone's card (Followers → Phones) lists its top level (`internal/`, `shared/`) and opens folders; files download as they are, folders as a stored zip. The nodes service does it (`nodesvc/phonefs.py`: `GET /api/phones/<name>/ls|file|zip/<path>`), with the token it holds: the page never sees it. Read-only, Range passes through, 409 while the phone is offline. Tested with a fake phone answering like `Dav.kt` (`TestPhoneFiles`) and through the Go proxy in headless Chrome.
 - **Not yet:** mounting phones on the master (phase 2, with the followers). rclone interop is untested.
 
 ## Copies onto a follower from the page (`nodes/tools/copy-agent.py`, 2026-12-05)

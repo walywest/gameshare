@@ -21,6 +21,9 @@ server proxies it at /svc/nodes/.
   POST /api/phone/hello             from a phone (phone/): its facts; the first reply carries its token
   POST /api/phones/<name>/repair    let the phone's next hello get a new token
   DELETE /api/phones/<name>         forget a phone (nothing on it is touched)
+  GET  /api/phones/<name>/ls/<path>    a folder on the phone: {path, entries: [{name, dir, size, mtime}]}
+  GET  /api/phones/<name>/file/<path>  one file from the phone (Range passes through)
+  GET  /api/phones/<name>/zip/<path>   a folder from the phone as a stored zip, streamed
   GET  /cache/...                   the package cache, for what followers are made of
 
 Writing a stick isn't here: it needs root, so the NixOS unit does it
@@ -35,14 +38,16 @@ import re
 import shutil
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
+from . import phonefs
 from .service import App, NoCopy, Refused
 
 log = logging.getLogger("nodes")
 MAX_BODY = 1 << 20
 COPY = re.compile(r"^/api/copies/([a-z0-9][a-z0-9_-]{0,39})(/report|/control)?$")
 PHONE = re.compile(r"^/api/phones/(phone[0-9]{1,3})(/repair)?$")
+PHONE_FS = re.compile(r"^/api/phones/(phone[0-9]{1,3})/(ls|file|zip)(/.*)?$")
 NODE = re.compile(r"^/api/nodes/(node[0-9]{1,3})(/cancel|/retry|/downloads|/actions|/mission|/inbox/[0-9a-f]{8})?$")
 
 
@@ -96,7 +101,63 @@ def make_handler(app: App):
                 return self._run(lambda: {"lines": list(app.image_log), **app.image_info()})
             if u.path == "/api/image/iso":
                 return self._iso()
+            pf = PHONE_FS.match(u.path)
+            if pf:
+                return self._phone_fs(pf.group(1), pf.group(2), pf.group(3) or "/")
             self._json(404, {"error": "not found"})
+
+        def _phone_fs(self, name: str, what: str, raw: str) -> None:
+            """A phone's files, read-only (phonefs). Errors before any byte is sent come back as JSON."""
+            try:
+                segs = phonefs.segments(raw)
+                base, token = app.phone_target(name)
+                if what == "ls":
+                    return self._json(200, {"path": "/" + "/".join(segs), "entries": phonefs.ls(base, token, segs)})
+                if not segs:
+                    raise ValueError("pick a file or a folder")
+                if what == "zip":
+                    phonefs.ls(base, token, segs)  # a missing folder is a 404 here, not a broken zip
+                    return self._phone_zip(base, token, segs)
+                r = phonefs.open_file(base, token, segs, self.headers.get("Range"))
+            except phonefs.PhoneError as e:
+                return self._json(e.code, {"error": str(e)})
+            except Refused as e:
+                return self._json(HTTPStatus.CONFLICT, {"error": str(e)})
+            except KeyError as e:
+                return self._json(HTTPStatus.NOT_FOUND, {"error": f"no phone {e}"})
+            except ValueError as e:
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            with r:
+                self.send_response(r.status)
+                for h in ("Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"):
+                    if r.getheader(h):
+                        self.send_header(h, r.getheader(h))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", self._attachment(segs[-1]))
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(r, self.wfile, 1 << 20)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _phone_zip(self, base: str, token: str, segs: list[str]) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", self._attachment(segs[-1] + ".zip"))
+            self.send_header("Connection", "close")  # no length known up front: the end of the zip ends the reply
+            self.end_headers()
+            try:
+                phonefs.write_zip(base, token, segs, self.wfile)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception:  # the reply has started: all that's left is to cut it short (the zip won't open)
+                log.exception("zip of %s", "/".join(segs))
+            self.close_connection = True
+
+        @staticmethod
+        def _attachment(name: str) -> str:
+            ascii_name = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in name)
+            return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
         def do_HEAD(self):  # noqa: N802
             u = urlsplit(self.path)

@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -783,6 +784,147 @@ class TestPhones(Base):
         self.assertNotIn("token", json.dumps(call("GET", "/api/status")[1]["phones"]))
         self.assertEqual(call("DELETE", "/api/phones/phone1"), (200, {"ok": True}))
         self.assertEqual(call("DELETE", "/api/phones/phone1")[0], 404)
+
+
+def fake_phone(root: Path, token: str):
+    """A phone's WebDAV as phone/.../Dav.kt answers it: Bearer token, PROPFIND Depth 1 (same XML), GET with one Range."""
+    import email.utils
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body=b"", headers=()):
+            self.send_response(code)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _target(self):
+            if self.headers.get("Authorization") != "Bearer " + token:
+                self._send(401, b"unauthorized\n")
+                return None
+            segs = [urllib.parse.unquote(s) for s in self.path.split("?")[0].split("/") if s]
+            f = root.joinpath(*segs) if segs else root
+            if not f.exists():
+                self._send(404, b"not found\n")
+                return None
+            return segs, f
+
+        def do_PROPFIND(self):  # noqa: N802
+            t = self._target()
+            if not t:
+                return
+            segs, f = t
+
+            def entry(segs, f):
+                href = "/" + "/".join(urllib.parse.quote(s, safe="") for s in segs) + ("/" if f.is_dir() and segs else "")
+                date = email.utils.formatdate(f.stat().st_mtime, usegmt=True)
+                kind = "<D:resourcetype><D:collection/></D:resourcetype>" if f.is_dir() else \
+                    f"<D:resourcetype/><D:getcontentlength>{f.stat().st_size}</D:getcontentlength>"
+                return (f"<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:displayname>{f.name}</D:displayname>"
+                        f"{kind}<D:getlastmodified>{date}</D:getlastmodified></D:prop>"
+                        "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n")
+            xml = '<?xml version="1.0" encoding="utf-8"?>\n<D:multistatus xmlns:D="DAV:">\n' + entry(segs, f)
+            if f.is_dir():
+                xml += "".join(entry(segs + [c.name], c) for c in sorted(f.iterdir()))
+            self._send(207, (xml + "</D:multistatus>\n").encode(), [("Content-Type", "application/xml; charset=utf-8")])
+
+        def do_GET(self):  # noqa: N802
+            t = self._target()
+            if not t:
+                return
+            data = t[1].read_bytes()
+            rng = self.headers.get("Range")
+            if rng:
+                a, b = rng[6:].split("-")
+                a, b = int(a), int(b) if b else len(data) - 1
+                return self._send(206, data[a:b + 1], [("Content-Range", f"bytes {a}-{b}/{len(data)}"), ("Accept-Ranges", "bytes")])
+            self._send(200, data, [("Accept-Ranges", "bytes")])
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+class TestPhoneFiles(TestHTTP):
+    """The page reads a phone's files through the service (phonefs): listing, one file, a folder as a zip."""
+
+    def setUp(self):
+        super().setUp()
+        r = self.app.phone_hello({"id": TestPhones.ID, "ip": "192.168.1.50", "port": 8800, "volumes": []})
+        self.root = self.tmp / "phone"
+        (self.root / "internal").mkdir(parents=True)
+        (self.root / "shared" / "Test" / "sub dir").mkdir(parents=True)
+        self.photo = bytes(range(256)) * 400
+        (self.root / "shared" / "Test" / "a b é.jpg").write_bytes(self.photo)
+        (self.root / "shared" / "Test" / "sub dir" / "n.txt").write_text("hello")
+        (self.tmp / "secret.txt").write_text("not on the phone")
+        self.phone = fake_phone(self.root, r["token"])
+        self.addCleanup(self.phone.shutdown)
+        p = self.app.phones[TestPhones.ID]
+        p.update(ip="127.0.0.1", port=self.phone.server_address[1])
+
+    def raw(self, path, headers=None):
+        req = urllib.request.Request(self.base + path, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_listing(self):
+        code, r = self.call("GET", "/api/phones/phone1/ls/")
+        self.assertEqual(code, 200)
+        self.assertEqual([(e["name"], e["dir"]) for e in r["entries"]], [("internal", True), ("shared", True)])
+        code, r = self.call("GET", "/api/phones/phone1/ls/shared/Test")
+        self.assertEqual((code, r["path"]), (200, "/shared/Test"))
+        self.assertEqual([(e["name"], e["dir"], e["size"]) for e in r["entries"]],
+                         [("sub dir", True, 0), ("a b é.jpg", False, len(self.photo))])
+        self.assertIsInstance(r["entries"][1]["mtime"], float)
+        self.assertEqual(self.call("GET", "/api/phones/phone1/ls/shared/nope")[0], 404)
+
+    def test_file_and_range(self):
+        path = "/api/phones/phone1/file/shared/Test/" + urllib.parse.quote("a b é.jpg")
+        code, h, body = self.raw(path)
+        self.assertEqual((code, body), (200, self.photo))
+        self.assertIn("filename*=UTF-8''a%20b%20%C3%A9.jpg", h["Content-Disposition"])
+        code, h, body = self.raw(path, {"Range": "bytes=1000-1999"})
+        self.assertEqual((code, body, h["Content-Range"]), (206, self.photo[1000:2000], f"bytes 1000-1999/{len(self.photo)}"))
+
+    def test_zip(self):
+        import io
+        import zipfile
+        code, h, body = self.raw("/api/phones/phone1/zip/shared/Test")
+        self.assertEqual((code, h["Content-Type"]), (200, "application/zip"))
+        self.assertIn('filename="Test.zip"', h["Content-Disposition"])
+        z = zipfile.ZipFile(io.BytesIO(body))
+        self.assertEqual(sorted(z.namelist()), ["a b é.jpg", "sub dir/n.txt"])
+        self.assertEqual(z.read("a b é.jpg"), self.photo)
+        self.assertEqual(z.read("sub dir/n.txt"), b"hello")
+        self.assertIsNone(z.testzip())
+        self.assertEqual(self.raw("/api/phones/phone1/zip/shared/nope")[0], 404)
+
+    def test_refused(self):
+        for p in ("/api/phones/phone1/file/shared/%2e%2e/%2e%2e/secret.txt", "/api/phones/phone1/ls/shared/..",
+                  "/api/phones/phone1/file/shared/a%2fb", "/api/phones/phone1/file/x%5cy", "/api/phones/phone1/file/%ff"):
+            code, _, body = self.raw(p)
+            self.assertEqual(code, 400, p)
+            self.assertNotIn(b"not on the phone", body)
+        self.assertEqual(self.raw("/api/phones/phone1/file/")[0], 400)  # the top level isn't a file
+        self.assertEqual(self.raw("/api/phones/phone9/ls/")[0], 404)
+        self.app.phones[TestPhones.ID]["token"] = "stale"  # the phone was re-paired elsewhere: it refuses
+        code, r = self.call("GET", "/api/phones/phone1/ls/")
+        self.assertEqual(code, 502)
+        self.assertNotIn("stale", json.dumps(r))
+        self.app.phones[TestPhones.ID]["lastSeen"] = time.time() - 3600
+        code, r = self.call("GET", "/api/phones/phone1/ls/")
+        self.assertEqual(code, 409)
+        self.assertIn("offline", r["error"])
 
 
 if __name__ == "__main__":
