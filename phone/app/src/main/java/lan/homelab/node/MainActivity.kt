@@ -26,6 +26,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var vols: TextView
     private lateinit var startBtn: Button
+    private lateinit var updBtn: Button
     private val ui = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
         override fun run() { show(); ui.postDelayed(this, 2000) }
@@ -60,6 +61,10 @@ class MainActivity : Activity() {
                     .setItems(list.map { it.name }.toTypedArray()) { _, i -> Shares.remove(this, list[i]); show() }
                     .setNegativeButton("Cancel", null).show()
             }
+        }
+        // Android 14 installs the app's own updates without a tap only once "Install unknown apps" is on for it.
+        updBtn = button("Allow automatic updates") {
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
         }
         col.addView(Switch(this).apply {
             text = "Start when the phone boots"
@@ -119,6 +124,8 @@ class MainActivity : Activity() {
             "${it.name}: lends ${gb(it.free())} (keeps ${gb(it.reserve)} free of ${gb(it.total())})"
         } + Shares.list(this).map { "shared/${it.name}: read-only" }).joinToString("\n").ifEmpty { "No storage available" }
         startBtn.text = if (on) "Stop" else "Start"
+        updBtn.text = if (packageManager.canRequestPackageInstalls()) "Automatic updates: on (version $APP_VERSION)"
+                      else "Allow automatic updates (tap, then turn on \"Allow from this source\")"
     }
 
     private fun toggle() {

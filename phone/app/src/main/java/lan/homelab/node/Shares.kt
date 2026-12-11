@@ -50,6 +50,7 @@ object Shares {
 
     /** The shared folders that still have their grant, with unique names. */
     fun list(ctx: Context): List<SafShare> {
+        if (saved(ctx).isEmpty()) return emptyList()
         val granted = ctx.contentResolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
         val out = ArrayList<SafShare>()
         val names = HashSet<String>()
