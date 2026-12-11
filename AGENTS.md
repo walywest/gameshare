@@ -61,6 +61,7 @@ modules/nodes/     the nodes service (Python, stdlib only) on 127.0.0.1:8791 (/s
 phone/             Homelab node, an Android app (Kotlin, no libraries): a phone lends its app's own folders over WebDAV
   app/src/main/java/lan/homelab/node/Dav.kt  the WebDAV subset rclone uses (plain JVM; DavTest runs it)
   build.sh         tests, signed release APK, the exact-permissions check (key in ~/.local/share/homelab-phone)
+  publish.sh       puts the APK and its version file on the homelab; phones update themselves from it
 homelab.json       desired state: which services run and how
 devenv.nix         ONE devenv for everything (Go server package, python venv, aria2, unar)
 ```
@@ -211,8 +212,9 @@ The box's one disk filled up, so other machines on the LAN become **followers**:
 
 ## Phones as storage (`phone/`, 2026-12-08)
 The owner asked for an APK so their old Galaxy A72 lends storage to the homelab, isolated from their personal data.
-- **Isolation is the design:** no storage permission at all, so the app sees only `getExternalFilesDirs` (its own folder on the phone and on the SD card), and so does the homelab through it. `build.sh` fails unless the APK's permissions are exactly INTERNET, WAKE_LOCK, FOREGROUND_SERVICE(+_SPECIAL_USE), RECEIVE_BOOT_COMPLETED, POST_NOTIFICATIONS. Don't add a library that brings more.
+- **Isolation is the design:** no storage permission at all, so the app sees only `getExternalFilesDirs` (its own folder on the phone and on the SD card), and so does the homelab through it. `build.sh` fails unless the APK's permissions are exactly INTERNET, WAKE_LOCK, FOREGROUND_SERVICE(+_SPECIAL_USE), RECEIVE_BOOT_COMPLETED, POST_NOTIFICATIONS, plus REQUEST_INSTALL_PACKAGES and UPDATE_PACKAGES_WITHOUT_USER_ACTION for its self-update (they reach no data). Don't add a library that brings more.
 - **Shared folders** (2026-12-11, owner's ask): "Share a folder" grants one folder through the system folder picker (SAF, `ACTION_OPEN_DOCUMENT_TREE`, a persisted read grant), which needs no permission. `Shares.kt` serves each as `shared/<name>/`, **read-only** (`Dav.kt` refuses every write there with 403; `DavTest.sharedFolders`).
+- **Self-update** (2026-12-11, owner's ask): `phone/publish.sh` puts the release APK and `homelab-node.json` (versionCode, sha256, size) in `<share>/Phone/`. Every 5 min the app (`Update.kt`) checks the JSON, downloads a newer APK, checks hash, package and version, and installs it with PackageInstaller and `USER_ACTION_NOT_REQUIRED` (an app updating itself, Android 12+): no tap. Android takes only an APK signed with the release key. If Android still wants a tap, a notification asks. `MY_PACKAGE_REPLACED` starts the service again. So: `phone/build.sh && phone/publish.sh` ships an update; bump `versionCode` first.
 - **The app:** a `specialUse` foreground service (no time limit, unlike `dataSync`) with a partial wake lock and a Wi-Fi lock. It serves WebDAV on :8800 and checks in every 60 s.
   - **Auth:** Bearer token, or Basic with it as password.
   - **Network:** private peers only, over wlan/eth, never mobile data.

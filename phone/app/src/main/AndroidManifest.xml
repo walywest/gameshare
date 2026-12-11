@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- No storage permission on purpose: the app only gets its own folders (getExternalFilesDirs),
-     never the phone's photos, downloads or other apps' files. build.sh checks this exact list. -->
+<!-- No storage permission on purpose: the app only gets its own folders (getExternalFilesDirs) and the
+     folders the owner picks to share, never the phone's photos, downloads or other apps' files.
+     The two install permissions let it update itself from the homelab (Update.kt); Android installs only an
+     APK signed with this app's key. build.sh checks this exact list. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -8,6 +10,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
 
     <application
         android:label="Homelab node"
@@ -33,7 +37,9 @@
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <receiver android:name=".UpdateReceiver" android:exported="false" />
     </application>
 </manifest>

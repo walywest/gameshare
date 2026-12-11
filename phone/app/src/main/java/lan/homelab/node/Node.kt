@@ -17,7 +17,7 @@ import java.util.Date
 import java.util.Locale
 
 const val PORT = 8800
-const val APP_VERSION = "1.1"
+const val APP_VERSION = "1.2"
 const val GB = 1L shl 30
 const val SD_KEEP = 1L shl 30
 val MASTER_RE = Regex("^[A-Za-z0-9.-]{1,100}(:[0-9]{1,5})?$")
@@ -46,6 +46,13 @@ class Prefs(ctx: Context) {
     var status: String
         get() = p.getString("status", null) ?: ""
         set(v) { p.edit().putString("status", v).apply() }
+    /** The last version the updater tried to install, and when (see Updater). */
+    var updateTried: Long
+        get() = p.getLong("updateTried", 0)
+        set(v) { p.edit().putLong("updateTried", v).apply() }
+    var updateAt: Long
+        get() = p.getLong("updateAt", 0)
+        set(v) { p.edit().putLong("updateAt", v).apply() }
 }
 
 /** The app-specific folders: internal storage first, then each SD card. No storage permission needed. */

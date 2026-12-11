@@ -40,6 +40,8 @@ android.permission.FOREGROUND_SERVICE_SPECIAL_USE
 android.permission.INTERNET
 android.permission.POST_NOTIFICATIONS
 android.permission.RECEIVE_BOOT_COMPLETED
+android.permission.REQUEST_INSTALL_PACKAGES
+android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION
 android.permission.WAKE_LOCK"
 got=$("$bt/aapt2" dump permissions "$apk" | grep -o "android\.permission\.[A-Z_]*\|[a-z][a-z.]*\.permission\.[A-Za-z_]*" | sort -u)
 if [ "$got" != "$want" ]; then

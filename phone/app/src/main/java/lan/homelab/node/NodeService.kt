@@ -66,6 +66,11 @@ class NodeService : Service() {
         } catch (e: Throwable) {
             Prefs(this).status = "Check-in failed: $e"
         }
+        try {
+            Updater.maybeCheck(this)
+        } catch (e: Throwable) {
+            Prefs(this).status = "Update check failed: $e"
+        }
     }
 
     override fun onDestroy() {
@@ -93,10 +98,16 @@ class NodeService : Service() {
     }
 }
 
+/** Starts the service at boot, and again after an update (Android stops the app to replace it). An update the app
+ *  installed itself happened while the service ran, so it comes back even with "start at boot" off. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
-        if (i.action == Intent.ACTION_BOOT_COMPLETED && Prefs(c).boot) {
-            c.startForegroundService(Intent(c, NodeService::class.java))
+        val p = Prefs(c)
+        val start = when (i.action) {
+            Intent.ACTION_BOOT_COMPLETED -> p.boot
+            Intent.ACTION_MY_PACKAGE_REPLACED -> p.boot || p.updateTried == Updater.installed(c)
+            else -> false
         }
+        if (start) c.startForegroundService(Intent(c, NodeService::class.java))
     }
 }
