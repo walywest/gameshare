@@ -14,12 +14,24 @@ What it adds is a queue of games that outlives the process:
 <root>/.fitfast/queue.json. Games run one at a time, in order, with their parts
 in parallel. A restart picks the queue up where it was; signed URLs don't
 survive it, so unfinished parts are simply resolved again.
+
+Game updates (scraper.parse_updates): a FitGirl post lists updates made by
+others to apply over the installed repack. Each is kept on its game. One on a
+host with a plugin is downloaded with it (unless the package was added with
+updates off), as parts whose ``sub`` is Updates/<update>/, so it lands, gets
+its own manifest and is extracted in that folder, never mixed with the
+repack's archives. One behind a link protector (filecrypt.cc) waits for the
+links someone gets from it in a browser (add_update). Every UPDATE_CHECK_S a
+finished game's page is read again (one page per CHECK_GAP_S at most): a new
+update is downloaded the same way, and a repack whose links are all new is
+flagged as ``newer`` rather than downloaded over the old one.
 """
 from __future__ import annotations
 
 import json
 import os
 import queue
+import re
 import secrets
 import tempfile
 import threading
@@ -33,7 +45,7 @@ from .resolve_proc import SubprocessResolver
 from .hosts import host_for
 from .resolver import DeadLinkError, common_folder_name, filename_from_fragment, sanitize_filename
 from .scrape_proc import SubprocessScraper
-from .scraper import ScrapeError, fast_scrape, game_title_from_links, link_name
+from .scraper import ScrapeError, fast_scrape, game_title_from_links, link_name, order_links
 from .state import DownloadState
 
 GAMES_DIR = "FitFast"            # under the served root, so gs can pull finished games
@@ -46,6 +58,9 @@ MIRROR_AFTER = 3             # attempts without progress before trying a part's 
 CHECKPOINT_EVERY_S = 10.0
 TICK_S = 1.0
 MAX_GAMES = 200
+UPDATES_DIR = "Updates"          # a game's updates: <game>/Updates/<update>/
+UPDATE_CHECK_S = 12 * 3600       # how often a finished game's page is read again
+CHECK_GAP_S = 60.0               # at most one automatic page check per this
 
 # queued: waiting its turn. scraping: reading the FitGirl page. downloading.
 # paused: by hand; its aria2 downloads are paused and it gives up its turn.
@@ -63,6 +78,15 @@ def _split(source: str) -> bool:
     """Whether this link downloads over several connections (see state.py)."""
     host = host_for(source)
     return host is not None and host.connections > 1
+
+
+_UPDATE_NAME_TAIL = re.compile(r"(?:\s*\(\d+\s+parts?\))?(?:\.(?:rar|zip|7z))?\s*$", re.IGNORECASE)
+
+
+def _update_folder(name: str) -> str:
+    """A safe folder name for an update: no separators, never . or .."""
+    n = sanitize_filename(_UPDATE_NAME_TAIL.sub("", name or "")).strip(" .")[:120].strip(" .")
+    return n or "update"
 
 
 class Part:
@@ -86,6 +110,7 @@ class Part:
         self.next_retry_at = 0.0
         self.best_completed = 0
         self.fails_without_progress = 0
+        self.sub = ""                   # folder under the game's: "" or Updates/<update>
 
     def url(self) -> str:
         """The link being used: the part's own, or the mirror it fell back to."""
@@ -95,7 +120,7 @@ class Part:
         return {"source": self.source, "filename": self.filename,
                 "state": self.state if self.state in ("done", "failed") else "queued",
                 "total": self.total, "completed": self.completed, "error": self.error,
-                "mirrors": self.mirrors, "via": self.via}
+                "mirrors": self.mirrors, "via": self.via, "sub": self.sub}
 
     @classmethod
     def load(cls, d: dict) -> "Part":
@@ -106,6 +131,8 @@ class Part:
         p.completed = int(d.get("completed") or 0)
         p.best_completed = p.completed
         p.error = d.get("error")
+        sub = str(d.get("sub") or "")
+        p.sub = sub if sub.startswith(UPDATES_DIR + "/") and ".." not in sub else ""
         return p
 
     def view(self) -> dict:
@@ -113,7 +140,7 @@ class Part:
         return {"filename": self.filename, "state": self.state, "total": self.total,
                 "completed": self.completed, "speed": self.speed, "error": self.error,
                 "retries": self.retry_count, "host": host.label if host else "",
-                "fallback": self.via > 0, "mirrors": len(self.mirrors)}
+                "fallback": self.via > 0, "mirrors": len(self.mirrors), "sub": self.sub}
 
 
 class Game:
@@ -137,6 +164,18 @@ class Game:
         self.finished: float | None = None
         self.started = False             # parts handed to the resolver this run
         self.scraping = False            # a scrape thread is running for it
+        # Game updates from its FitGirl page: {key, name, source, join, direct,
+        # links, set, folder, added, found}. ``folder`` is under UPDATES_DIR
+        # ("" when its files are already the game's own, from before updates
+        # were kept apart); ``added`` once its parts are on the game.
+        self.updates: list[dict] = []
+        self.with_updates = True         # download the updates a plugin can fetch
+        self.release: str | None = None  # the page's heading when it was read: the repack's version
+        self.newer: str | None = None    # the page's heading, once it holds a different repack
+        self.checked: float | None = None
+        self.check_error: str | None = None
+        self.checking = False
+        self.extracted: list[str] = []   # folders ("" or a part's sub) extracted without errors
 
     def saved(self) -> dict:
         state = self.state
@@ -146,7 +185,10 @@ class Game:
                 "parts": [p.saved() for p in self.parts], "state": state, "error": self.error,
                 "message": self.message, "extract": self.extract,
                 "delete_archives": self.delete_archives, "reverse": self.reverse,
-                "created": self.created, "finished": self.finished}
+                "created": self.created, "finished": self.finished,
+                "updates": self.updates, "with_updates": self.with_updates, "release": self.release,
+                "newer": self.newer, "checked": self.checked, "check_error": self.check_error,
+                "extracted": self.extracted}
 
     @classmethod
     def load(cls, d: dict) -> "Game":
@@ -161,7 +203,41 @@ class Game:
         g.message = d.get("message") or ""
         g.created = float(d.get("created") or time.time())
         g.finished = d.get("finished")
+        g.updates = [u for u in d.get("updates") or [] if isinstance(u, dict) and u.get("key")]
+        g.with_updates = bool(d.get("with_updates", True))
+        g.release = d.get("release")
+        g.newer = d.get("newer")
+        g.checked = d.get("checked")
+        g.check_error = d.get("check_error")
+        if "extracted" in d:
+            g.extracted = [str(x) for x in d.get("extracted") or []]
+        elif g.state == "done" and g.extract:
+            g.extracted = [""]           # finished before this was kept: never extract it again
         return g
+
+    def update_parts(self, u: dict) -> list[Part]:
+        sub = f"{UPDATES_DIR}/{u.get('folder')}" if u.get("folder") else None
+        return [p for p in self.parts if sub and p.sub == sub]
+
+    def update_view(self, u: dict) -> dict:
+        parts = self.update_parts(u)
+        done = sum(1 for p in parts if p.state == "done")
+        if u.get("added") and not u.get("folder"):
+            state = "in the game's folder"
+        elif not parts:
+            state = "not downloaded" if u.get("direct") else "needs links"
+        elif any(p.state == "failed" for p in parts):
+            state = "failed"
+        elif done == len(parts):
+            sub = parts[0].sub
+            state = "extracted" if sub in self.extracted else "downloaded"
+        else:
+            state = "downloading" if self.state in ("downloading", "extracting") else "queued"
+        return {"key": u.get("key"), "name": u.get("name"), "source": u.get("source") or "",
+                "join": u.get("join") or "", "direct": bool(u.get("direct")),
+                "links": [] if u.get("direct") else list(u.get("links") or [])[:10],
+                "folder": f"{UPDATES_DIR}/{u['folder']}" if u.get("folder") else "",
+                "found": u.get("found"), "state": state, "parts": len(parts), "done": done}
 
     def view(self) -> dict:
         counts: dict[str, int] = {}
@@ -176,7 +252,11 @@ class Game:
                 "extract": self.extract, "delete_archives": self.delete_archives, "reverse": self.reverse,
                 "created": self.created, "finished": self.finished, "counts": counts,
                 "total": total, "completed": completed, "speed": speed,
-                "parts": [p.view() for p in self.parts]}
+                "parts": [p.view() for p in self.parts],
+                "page": self.page, "release": self.release, "newer": self.newer,
+                "with_updates": self.with_updates, "checked": self.checked,
+                "checking": self.checking, "check_error": self.check_error,
+                "updates": [self.update_view(u) for u in self.updates]}
 
     def path(self) -> str:
         return f"{GAMES_DIR}/{self.folder}" if self.folder else ""
@@ -200,6 +280,7 @@ class Manager:
         self._dirty = False
         self._last_save = 0.0
         self._last_checkpoint = 0.0
+        self._last_auto_check = 0.0
         self._workers: list[threading.Thread] = []
         self.log = get_logger()
 
@@ -244,12 +325,17 @@ class Manager:
     def add(self, page: str | None, links: list[str], extract: bool = True,
             delete_archives: bool = False, title: str | None = None,
             names: dict[str, str] | None = None,
-            mirrors: dict[str, list[str]] | None = None, reverse: bool = False) -> Game:
+            mirrors: dict[str, list[str]] | None = None, reverse: bool = False,
+            updates: list[dict] | None = None, with_updates: bool = True,
+            release: str | None = None) -> Game:
         """Queue a package. ``names`` maps links to filenames a link check
         found, for hosts whose links don't carry them (FitGirl's do).
         ``mirrors`` maps links to copies on other hosts, their fallbacks.
-        ``reverse`` downloads the parts from the last one back."""
+        ``reverse`` downloads the parts from the last one back. ``updates``
+        are the page's game updates when it was read already (a link check);
+        ``with_updates`` downloads those a plugin can fetch."""
         g = Game(page, links, extract, delete_archives, reverse)
+        g.with_updates, g.release = with_updates, release
         for p in g.parts:
             if names and names.get(p.source):
                 p.filename = sanitize_filename(names[p.source])
@@ -261,6 +347,8 @@ class Manager:
                 known = [p.filename for p in g.parts if p.filename]
                 g.title = common_folder_name(known) if known else None
         with self.lock:
+            if updates:
+                self._merge_updates(g, updates)
             done = [x for x in self.games if x.state in ("done", "failed")]
             while len(self.games) >= MAX_GAMES and done:
                 self.games.remove(done.pop(0))
@@ -366,6 +454,170 @@ class Manager:
         if self.downloader is not None:
             self.downloader.set_overall_limit(self.limit_mbps)
 
+    # ── game updates ──────────────────────────────────────────────────────────
+    @staticmethod
+    def _open_for_parts(g: Game) -> bool:
+        """Whether files can be put on a game now: finished, or not begun. A
+        running turn already handed its parts out and would wait for new ones
+        forever."""
+        return g.state in ("done", "failed") or (g.state in ("queued", "scraping", "paused") and not g.started)
+
+    def _merge_updates(self, g: Game, entries: list[dict], found: float | None = None) -> list[str]:
+        """Keep a page's updates on its game (lock held). A new one a plugin can
+        fetch gets its parts, unless the game has updates off or is mid-turn
+        (the next check adds them). Returns the names of the updates that got
+        parts."""
+        known = {u["key"]: u for u in g.updates}
+        added: list[str] = []
+        for e in entries:
+            if not isinstance(e, dict) or not e.get("key") or not isinstance(e.get("links"), list):
+                continue
+            u = known.get(e["key"])
+            if u is None:
+                folders = {x.get("folder") for x in g.updates}
+                folder = base = _update_folder(e.get("set") or e.get("name") or "")
+                n = 2
+                while folder in folders:
+                    folder, n = f"{base} ({n})", n + 1
+                u = {"key": str(e["key"]), "direct": bool(e.get("direct")), "set": e.get("set"),
+                     "folder": folder, "added": False, "found": found or time.time()}
+                g.updates.append(u)
+                known[u["key"]] = u
+            for k in ("name", "source", "join"):
+                u[k] = str(e.get(k) or u.get(k) or "")[:200]
+            u["links"] = [str(x) for x in e["links"]][:60]
+            if u["direct"] and not u["added"] and g.with_updates and self._open_for_parts(g):
+                # Downloaded with the repack before updates were kept apart:
+                # the files are already in the game's folder.
+                ours = {x for p in g.parts if not p.sub for x in [p.source] + p.mirrors}
+                if u["links"] and all(link in ours for link in u["links"]):
+                    u["added"], u["folder"] = True, ""
+                elif self._add_update_parts(g, u, u["links"]):
+                    added.append(u["name"])
+        return added
+
+    def _add_update_parts(self, g: Game, u: dict, links: list[str],
+                          names: dict[str, str] | None = None) -> int:
+        """Put an update's files on its game, in its own folder (lock held)."""
+        if not u.get("folder"):
+            return 0
+        sub = f"{UPDATES_DIR}/{u['folder']}"
+        primaries, mirrors = order_links(links)
+        have = {p.source for p in g.parts}
+        n = 0
+        for link in primaries:
+            if link in have:
+                continue
+            p = Part(link, mirrors=mirrors.get(link))
+            p.sub = sub
+            if names and names.get(link):
+                p.filename = sanitize_filename(names[link])
+            g.parts.append(p)
+            n += 1
+        u["added"] = u.get("added") or n > 0
+        return n
+
+    def _requeue(self, g: Game) -> None:
+        """A finished game with new files takes another turn, at the end of
+        the queue (lock held)."""
+        if g.state in ("done", "failed"):
+            g.state, g.error, g.finished, g.started = "queued", None, None, False
+            if g in self.games:
+                self.games.remove(g)
+                self.games.append(g)
+        self._changed()
+
+    def add_update(self, gid: str, key: str, links: list[str] | None = None,
+                   names: dict[str, str] | None = None) -> int:
+        """Download one of a game's updates: its own links for one a plugin
+        can fetch, or ``links`` someone got from a link protector. Raises
+        KeyError for an unknown game or update, ValueError when it can't now."""
+        with self.lock:
+            g = self.get(gid)
+            u = next((x for x in g.updates if x.get("key") == key), None) if g else None
+            if u is None:
+                raise KeyError(key)
+            if not self._open_for_parts(g):
+                raise ValueError("it's downloading: add it once this download is done")
+            if links is None:
+                if not u.get("direct"):
+                    raise ValueError("this update is behind a link protector: open it in your "
+                                     "browser and paste the links it gives you")
+                links = u.get("links") or []
+            if not u.get("folder"):
+                raise ValueError("this update is already in the game's folder")
+            n = self._add_update_parts(g, u, links, names)
+            if n:
+                self._requeue(g)
+            self._changed()
+            return n
+
+    def check(self, gid: str) -> bool:
+        """Read a game's FitGirl page again, now: new updates, a newer repack."""
+        with self.lock:
+            g = self.get(gid)
+            if g is None or not g.page or g.checking:
+                return False
+            g.checking = True
+            self._changed()
+        threading.Thread(target=self._check, args=(g, True), daemon=True, name=f"check-{g.id}").start()
+        return True
+
+    def _check(self, g: Game, browser: bool = False) -> None:
+        try:
+            try:
+                result = fast_scrape(g.page)
+            except ScrapeError:
+                if not browser:
+                    raise
+                result = SubprocessScraper().scrape(g.page, fast=False)
+        except Exception as e:
+            with self.lock:
+                g.checking, g.checked = False, time.time()
+                g.check_error = f"couldn't read the page: {e}"[:300]
+                self._changed()
+            self.log.info("fitfast: update check for %s failed: %s", g.id, e)
+            return
+        with self.lock:
+            g.checking, g.checked, g.check_error = False, time.time(), None
+            if g not in self.games:
+                return
+            before = len(g.updates)
+            added = self._merge_updates(g, result.updates)
+            ours = {x for p in g.parts if not p.sub for x in [p.source] + p.mirrors}
+            page = set(result.links) | {m for ms in result.mirrors.values() for m in ms}
+            # None of the files we have is on the page any more: FitGirl put a
+            # new repack there. Flagged, not downloaded over this one.
+            g.newer = (result.release or "a new repack") if ours and page and not ours & page else None
+            g.release = g.release or result.release
+            if added:
+                self._requeue(g)
+            self._changed()
+        self.log.info("fitfast: checked %s: %d new update(s), %d to download%s", g.id,
+                      len(g.updates) - before, len(added), ", newer repack" if g.newer else "")
+
+    def _maybe_check(self) -> None:
+        """Read one finished game's page again when it's due (UPDATE_CHECK_S),
+        never more than one page per CHECK_GAP_S. Browserless only: a page that
+        refuses it is tried again next time."""
+        now = time.time()
+        if now - self._last_auto_check < CHECK_GAP_S:
+            return
+        with self.lock:
+            if any(g.checking for g in self.games):
+                return
+            g = next((g for g in self.games if g.page and g.state == "done" and g.folder
+                      and now - (g.checked or g.finished or now) >= UPDATE_CHECK_S), None)
+            if g is None:
+                return
+            self._last_auto_check = now
+            g.checking = True
+        if not (self.games_dir / g.folder).is_dir():
+            with self.lock:                 # deleted from the share: nothing to update
+                g.checking, g.checked = False, now
+            return
+        threading.Thread(target=self._check, args=(g, False), daemon=True, name=f"check-{g.id}").start()
+
     # ── the engine ────────────────────────────────────────────────────────────
     def start(self) -> None:
         self.load()
@@ -392,6 +644,7 @@ class Manager:
         while not self.stopping.is_set():
             try:
                 self._tick()
+                self._maybe_check()
             except Exception as e:
                 log_exception("fitfast control loop", e)
             if self._dirty and time.time() - self._last_save > 2:
@@ -466,14 +719,62 @@ class Manager:
                 return
             g.parts = [Part(u, mirrors=result.mirrors.get(u)) for u in result.links]
             g.title = game_title_from_links(result.links) or result.title or g.title
+            g.release = result.release or g.release
+            g.checked = time.time()
+            if g.parts:
+                self._merge_updates(g, result.updates)
             if not g.parts:
                 g.state, g.error, g.finished = "failed", "no FuckingFast or DataNodes links on that page", time.time()
             elif g.state == "scraping":
                 g.state = "queued"
             elif g.state == "paused":
                 g.paused_from = "queued"
-            g.message = f"Found {len(g.parts)} part(s)."
+            n = sum(1 for u in g.updates if u.get("added") and u.get("folder"))
+            g.message = f"Found {len(result.links)} part(s)" + (f" and {n} update(s) to download." if n else ".")
+            if len(g.updates) > n:
+                g.message += f" {len(g.updates) - n} more update(s) are listed on the page: see Updates."
             self._changed()
+
+    def _state(self, g: Game, sub: str = "") -> DownloadState:
+        """The manifest of the folder a part lands in: the game's, or an update's."""
+        key = (g.id, sub)
+        st = self.states.get(key)
+        if st is None:
+            folder = self.games_dir / g.folder
+            st = self.states[key] = DownloadState(folder / sub if sub else folder)
+        return st
+
+    def _choose_folder(self, g: Game) -> str:
+        """The game's folder name (lock held): its title, unless a folder of
+        that name holds another repack's files of the same names (FitGirl
+        reposts a game under the same file names when it updates the repack),
+        which aria2 would otherwise take as partials of these and append to."""
+        names = [p.filename for p in g.parts if p.filename]
+        base = sanitize_filename(g.title) if g.title else common_folder_name(names)
+        tries = [base]
+        if g.release and sanitize_filename(g.release) != base:
+            tries.append(sanitize_filename(g.release))
+        tries += [f"{base} ({i})" for i in range(2, 20)]
+        for name in tries:
+            if not self._clashes(g, self.games_dir / name):
+                return name
+        return f"{base} ({g.id})"
+
+    def _clashes(self, g: Game, folder: Path) -> bool:
+        if not folder.is_dir():
+            return False
+        ours = {x for p in g.parts for x in [p.source] + p.mirrors}
+        by_name = {str(e.get("filename") or "").lower(): src
+                   for src, e in DownloadState(folder).entries().items()}
+        for p in g.parts:
+            if p.sub or not p.filename:
+                continue
+            src = by_name.get(p.filename.lower())
+            if src is not None and src not in ours:
+                return True
+            if src is None and (folder / p.filename).exists():
+                return True
+        return False
 
     def _ensure_downloader(self) -> Downloader:
         if self.downloader is None:
@@ -486,22 +787,22 @@ class Manager:
         """Start a game's turn: skip what's already whole, queue the rest for resolving."""
         with self.lock:
             if not g.folder:
-                names = [p.filename for p in g.parts if p.filename]
-                g.folder = sanitize_filename(g.title) if g.title else common_folder_name(names)
+                g.folder = self._choose_folder(g)
+            subs = sorted({p.sub for p in g.parts})
         folder = self.games_dir / g.folder
         try:
-            folder.mkdir(parents=True, exist_ok=True)
+            for sub in subs:
+                (folder / sub if sub else folder).mkdir(parents=True, exist_ok=True)
         except OSError as e:
             with self.lock:
                 g.state, g.error, g.finished = "failed", f"can't create {folder}: {e}", time.time()
                 self._changed()
             return
-        st = self.states.get(g.id) or DownloadState(folder)
-        self.states[g.id] = st
         pending: list[Part] = []
         vanished: list[str] = []
         with self.lock:
             for p in g.parts:
+                st = self._state(g, p.sub)
                 if p.state in ("done", "failed"):
                     if p.state == "done" and not st.is_complete(p.source) and st.vanished(p.source):
                         vanished.append(p.filename)
@@ -536,7 +837,9 @@ class Manager:
                          + (", from the last one back" if g.reverse else "")) if pending else ""
             self._changed()
             # aria2 takes them in the order they're handed over, a few at a time.
-            for p in (reversed(pending) if g.reverse else pending):
+            # The repack's parts first, its updates last.
+            main = [p for p in pending if not p.sub]
+            for p in (main[::-1] if g.reverse else main) + [p for p in pending if p.sub]:
                 self.resolve_q.put((g.id, p))
         self.log.info("fitfast: game %s: %d to download, %d already whole",
                       g.id, len(pending), len(g.parts) - len(pending))
@@ -576,7 +879,7 @@ class Manager:
                 self.resolver = None
             if p.via and p.filename:
                 filename = p.filename   # a mirror continues the same file
-            st = self.states.get(gid)
+            st = self.states.get((gid, p.sub))
             host = host_for(link)
             split = _split(link)
             if st is not None:
@@ -591,7 +894,7 @@ class Manager:
                 if p.state != "resolving" or d is None or self.stopping.is_set():
                     continue
                 p.filename = filename
-                folder = str(self.games_dir / g.folder)
+                folder = str(self.games_dir / g.folder / p.sub if p.sub else self.games_dir / g.folder)
             try:
                 gid_ = d.add(signed, folder, filename,
                              connections=host.connections if host else 1,
@@ -673,7 +976,7 @@ class Manager:
                 status = st.get("status", "")
                 if status == "complete":
                     p.state, p.speed, p.gid = "done", 0, None
-                    s = self.states.get(g.id)
+                    s = self.states.get((g.id, p.sub))
                     if s is not None:
                         s.record_complete(p.source, p.filename, p.total)
                     self._changed()
@@ -684,7 +987,7 @@ class Manager:
             self._last_checkpoint = now
             with self.lock:
                 for g, p in live:
-                    s = self.states.get(g.id)
+                    s = self.states.get((g.id, p.sub))
                     if s is not None and p.state == "downloading" and p.total:
                         s.record_progress(p.source, p.filename, p.total, p.completed)
                 self._changed()
@@ -707,22 +1010,38 @@ class Manager:
                 g.state, g.finished = "failed", time.time()
                 g.error = "some parts kept failing; press Retry to try them again"
             return
-        if g.extract and done and find_unrar() is not None:
+        if g.extract and done and self._to_extract(g) and find_unrar() is not None:
             self._spawn(self._extract, g)
             return
         with self.lock:
             g.state, g.finished = "done", time.time()
             self._changed()
 
+    def _to_extract(self, g: Game) -> list[str]:
+        """Folders with downloaded parts not yet extracted: the repack's own
+        ("") first, then each update's, in the page's order."""
+        with self.lock:
+            done = {p.sub for p in g.parts if p.state == "done"}
+            order = [""] + [f"{UPDATES_DIR}/{u['folder']}" for u in g.updates if u.get("folder")]
+            return [s for s in order if s in done and s not in g.extracted]
+
     def _extract(self, g: Game) -> None:
-        folder = self.games_dir / g.folder
-
-        def on_start(name, i, total):
-            with self.lock:
-                g.message = f"Extracting {i}/{total}: {name}"
-
+        base = self.games_dir / g.folder
+        ok = fail = 0
         try:
-            ok, fail = extract_all(folder, delete_after=g.delete_archives, on_set_start=on_start)
+            for sub in self._to_extract(g):
+                label = f"{sub.split('/', 1)[1]}: " if sub else ""
+
+                def on_start(name, i, total, label=label):
+                    with self.lock:
+                        g.message = f"Extracting {label}{i}/{total}: {name}"
+
+                o, f = extract_all(base / sub if sub else base, delete_after=g.delete_archives,
+                                   on_set_start=on_start)
+                ok, fail = ok + o, fail + f
+                if not f:
+                    with self.lock:
+                        g.extracted.append(sub)
             with self.lock:
                 g.message = f"Extracted {ok} set(s)" + (f", {fail} failed" if fail else "")
                 g.state = "failed" if fail else "done"

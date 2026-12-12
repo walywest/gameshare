@@ -194,7 +194,7 @@ class CheckThenQueue(unittest.TestCase):
         added = {}
 
         class FakeManager:
-            def add(self, page, links, extract, delete, title, names=None, mirrors=None, reverse=False):
+            def add(self, page, links, extract, delete, title, names=None, mirrors=None, reverse=False, **kw):
                 added.update(page=page, links=links, title=title, names=names, extract=extract, mirrors=mirrors,
                              reverse=reverse)
                 return mock.Mock(id="dl1")

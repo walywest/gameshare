@@ -120,7 +120,8 @@ class SubprocessScraper:
             except ValueError:
                 continue
             if isinstance(data.get("links"), list):
-                return ScrapeResult(data["links"], data.get("title") or None, data.get("mirrors") or {})
+                return ScrapeResult(data["links"], data.get("title") or None, data.get("mirrors") or {},
+                                    data.get("updates") or [], data.get("release") or None)
         raise ScrapeError("worker produced no result")
 
 
@@ -142,7 +143,8 @@ def _worker_main(argv: list[str]) -> int:
         print(str(e), file=sys.stderr)
         return 1
     # A bare marker line keeps us immune to whatever the browser prints.
-    print(json.dumps({"links": result.links, "title": result.title, "mirrors": result.mirrors}), flush=True)
+    print(json.dumps({"links": result.links, "title": result.title, "mirrors": result.mirrors,
+                      "updates": result.updates, "release": result.release}), flush=True)
     return 0
 
 

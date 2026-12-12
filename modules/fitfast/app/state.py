@@ -155,6 +155,11 @@ class DownloadState:
             entry = self._entries.get(url)
             return dict(entry) if entry else None
 
+    def entries(self) -> dict[str, dict]:
+        """Every file the manifest knows, by source URL (copies)."""
+        with self._lock:
+            return {k: dict(v) for k, v in self._entries.items()}
+
     def known_filename(self, url: str) -> str | None:
         entry = self.get(url)
         name = entry.get("filename") if entry else None

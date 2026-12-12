@@ -24,11 +24,11 @@ client/            gs: Bubble Tea TUI for transfers (runs in WSL). Its only home
 modules/fitfast/   FitFast downloader (Python), imported with git subtree (history kept)
   app/manager.py   headless server-side download engine (queue, aria2, retries, extract)
   app/hosts.py     one plugin per file host (FuckingFast, BuzzHeavier, DataNodes): fast resolve, browser steps
-  app/scraper.py   FitGirl pages: FuckingFast and DataNodes links, paired by file name (pair_mirrors)
+  app/scraper.py   FitGirl pages: FuckingFast and DataNodes links, paired by file name (pair_mirrors); game updates (parse_updates)
   app/resolver.py  shared: errors, curl_cffi session, filename helpers, the Camoufox driver
   app/web.py       HTTP API: /api/status, /api/downloads*, /api/jobs* (link grabber / check)
   app/tui.py       LEGACY Textual UI. Kept for reference; nothing runs it. Don't extend it
-  tests/           unittest: manager (fake aria2 + resolver), hosts and link grabber (canned pages)
+  tests/           unittest: manager (fake aria2 + resolver), hosts and link grabber, game updates (canned pages)
 modules/nixos/     NixOS admin unit (Python, stdlib only): the box's OS, gated by the root password
   admin/root.py    run a command as root: su (root's password) or sudo, typed into a pty
   admin/system.py  facts, /etc/nixos files (+ backups), generations, root jobs as systemd units, auto-rollback,
@@ -118,6 +118,12 @@ Git auth comes from `GIT_PASS` in `.env` (repo root or `server/`), fed through a
   - **Connections:** per host (`Host.connections`). FuckingFast: **one per file**, because its CDN breaks bounded Range requests (see the `downloader.py` docstring); the daemon's global `--split=1` stays for it. BuzzHeavier: 8, since it caps each connection at ~350 KB/s and answers bounded ranges correctly. A split download's partial has holes and reaches full length early, so `state.py` takes `split=True` for those: no healing, and a file with holes never counts as finished (read its "Split downloads" docstring).
   - **From the last file** (`reverse` on `POST /api/downloads`, the page's checkbox; 2026-12-04): parts go to the resolver, and so to aria2, from the last one back. It's for splitting a package with a follower on a mission: it starts from the first part away from home, the master from the last, and the halves meet. Saved in the queue and carried to a follower's inbox.
   - **Link grabber:** a job (`/api/jobs`) resolves each link and, for hosts with `probe`, asks for one byte to learn the exact size. `POST /api/downloads` with `job`, `sources` and `title` queues the picked links as a package; with `text` of links that carry no filenames, it runs a job with `autostart` and queues once checked.
+  - **Game updates** (2026-12-12): `scraper.parse_updates` reads each `<h3>Game Updates…` box (the div after it; the "Discussion" link below isn't an update) into entries `{key, name, source, join, direct, links, set}`. Their links never become repack parts, nor do those of boxes inside an `su-spoiler` (an older build), which aren't kept. `direct` entries (a host with a plugin) are one archive set each; the rest are one protector link each plus their "| FC Mirror" copies.
+    - On the game (`Game.updates`, `with_updates`, `release`, `newer`, `extracted`): a direct update gets parts with `sub = Updates/<folder>`, its own `.fitfast.json` (`_state(g, sub)`), resolved after the repack's parts and extracted once per folder (`_to_extract`). Games saved as done before this load with `extracted=[""]`, so they're never re-extracted.
+    - Parts are added only when the game is done/failed or hasn't started (`_open_for_parts`); mid-turn, updates are only recorded. `POST /api/downloads/<id>/update {key}` or `{key, text}` (pasted links, which a one-line `prompt()` can run together) and `/check` (202).
+    - `_maybe_check` re-reads one finished game's page per `CHECK_GAP_S` once `UPDATE_CHECK_S` (12 h) has passed, browserless only. New direct updates requeue the game at the end; `newer` is set when none of its files are on the page any more. `_choose_folder` avoids a `FitFast/<title>` holding another repack's files of the same names.
+    - **Link protectors are the owner's job.** filecrypt.cc and keeplinks sit behind Cloudflare and captchas, and getting past them automatically (TLS impersonation, Camoufox, captcha solving) was refused as unauthorized access. Don't build it: the card links the container and takes pasted links.
+    - Tests: `tests/test_updates.py` (canned pages, the manager with the fakes, the web API).
   - **SIGTERM:** stops aria2 cleanly, which keeps its control files, then saves the queue.
 - If the Camoufox browser is missing, it installs in the background on start (`BROWSER` status in `/api/status`). Fast resolving works without it.
 - `PYTHONUNBUFFERED=1` is set in `homelab.json`, so its logs reach the page live.
