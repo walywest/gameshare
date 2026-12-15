@@ -55,7 +55,9 @@ func newFakeDisk(t *testing.T) *fakeDisk {
 	writeData(t, filepath.Join(d.home, "projects", "tool", "big.bin"), 2*mb)
 	os.MkdirAll(filepath.Join(d.home, "projects", "tool", ".git"), 0o755)
 	writeData(t, filepath.Join(d.home, "Games", "Grand Theft Auto VI", "part01.rar"), 2*mb)
-	writeData(t, filepath.Join(d.home, "Games", "Other", "x.bin"), 2*mb)
+	// Smaller than GTA VI's folder, so Games is mostly that folder on any filesystem
+	// (a folder's own blocks are 0 on tmpfs and 4 KiB on ext4).
+	writeData(t, filepath.Join(d.home, "Games", "Other", "x.bin"), mb/2)
 
 	cf := filepath.Join(d.home, ".cache", "camoufox")
 	writeData(t, filepath.Join(cf, "browsers", "official", "135", "libxul.so"), 2*mb)
