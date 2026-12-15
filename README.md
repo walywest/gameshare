@@ -84,7 +84,13 @@ The server serves a page at `http://<server>:8080/` that brings everything toget
 
 - **Overview**: one card per page with what matters now: free space, what's moving, downloads, followers online, services, and the NixOS generation. Each card opens its page.
 
-- **Storage**: free and total space on the shared folder's disk, what the share uses, its largest folders, unfinished uploads kept for resuming, and the folders still holding `.rar` archives (`GET /api/storage`).
+- **Storage**: where the space on the share's disk goes. All of it, not just the share: hidden folders, games, apps' data, caches, the Nix store.
+  - **The bar** splits what's used by kind: shared files, PC migration copies, games and apps, caches, other files in your home, the system. **Not readable here** is space in folders only root can read, which the scan can't measure; they're named under it.
+  - **Biggest things on the disk** lists the largest items by name (a Steam game by its title, an app's data, an old Camoufox), each with what it is and its path.
+  - **Browse the disk** goes folder by folder from the top (`/#/storage/home/<user>`), largest first.
+  - **Delete** (or **Uninstall** for a Steam game) sits wherever deleting is safe. Everywhere else the row says why it stays. Only what the homelab's user owns, in its home or the share, can go. Never the homelab's code or its services' state, Steam or Flatpak themselves, keys, a folder with a git repository in it, the Camoufox FitFast uses, or anything named GTA VI. Uninstalling a Steam game also removes Steam's manifest and shader cache for it; its saves stay. For the Nix store, **Clean up** opens the NixOS page.
+  - A scan walks the whole disk at idle priority (about 80 s on the box). It runs when Storage opens and the last scan is over 15 minutes old, after a delete, or on **Scan again**. The page shows the last one meanwhile (`GET /api/disk?path=`, `POST /api/disk/scan`, `POST /api/disk/delete?path=`).
+  - Below: unfinished uploads kept for resuming, and the folders still holding `.rar` archives (`GET /api/storage`).
 - **Transfers**: every upload and download moving through the server right now, with progress, speed, ETA and the client's address (`GET /api/transfers`). gs's queue lives on the WSL machine, so items waiting there show up once they start.
   - **Copies onto followers** show here too, with Pause/Resume and a speed limit. Start one with `nodes/tools/copy-agent.py` on the machine that has the files, for example:
 

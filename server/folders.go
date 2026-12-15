@@ -234,6 +234,7 @@ func handleDeleteExtracted(w http.ResponseWriter, r *http.Request) {
 		os.Remove(dirs[i])
 	}
 	log.Printf("deleted %d extracted files (%d bytes) under %s", deleted, freed, dir)
+	diskChanged()
 	storageMu.Lock()
 	storageCache = nil
 	storageMu.Unlock()
@@ -286,6 +287,7 @@ func handleDeleteArchives(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	log.Printf("deleted %d archives (%d bytes) under %s", deleted, freed, dir)
+	diskChanged()
 	storageMu.Lock()
 	storageCache = nil
 	storageMu.Unlock()

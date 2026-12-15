@@ -353,6 +353,7 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("deleted %s", target)
+	diskChanged()
 	writeJSON(w, map[string]any{"ok": true})
 }
 
@@ -504,6 +505,9 @@ func main() {
 	mux.HandleFunc("/api/speed/disk", handleSpeedDisk)
 	mux.HandleFunc("GET /api/storage", handleStorage)
 	mux.HandleFunc("GET /api/transfers", handleTransfers)
+	mux.HandleFunc("GET /api/disk", handleDisk)
+	mux.HandleFunc("POST /api/disk/scan", handleDiskScan)
+	mux.HandleFunc("POST /api/disk/delete", handleDiskDelete)
 	mux.HandleFunc("GET /zip", handleZip)
 	mux.HandleFunc("POST /api/archives/delete", handleDeleteArchives)
 	mux.HandleFunc("POST /api/extracted/delete", handleDeleteExtracted)

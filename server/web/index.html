@@ -9,10 +9,15 @@
   --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5f6b7a; --border: #dde2e8;
   --accent: #2f6fde; --accent-text: #fff; --ok: #1f8a4c; --warn: #b7791f; --bad: #c53030;
   --track: #e7ebf0; --code: #f0f2f5;
+  /* Storage's categories: the reference palette's first six slots, in its validated order */
+  --c-share: #257de0; --c-leftover: #f47230; --c-apps: #00b894; --c-cache: #f2a600; --c-home: #ee7fac; --c-system: #008a17;
+  --c-unread: #8a94a1;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #111418; --panel: #1a1e24; --text: #e6e9ee; --muted: #93a0b0; --border: #2b313a;
-    --accent: #5b8ff0; --ok: #46c27a; --warn: #e0a83a; --bad: #f06464; --track: #2b313a; --code: #14171c; }
+    --accent: #5b8ff0; --ok: #46c27a; --warn: #e0a83a; --bad: #f06464; --track: #2b313a; --code: #14171c;
+    --c-share: #338ced; --c-leftover: #e76624; --c-apps: #00a888; --c-cache: #d28e05; --c-home: #e24d8b; --c-system: #0aac23;
+    --c-unread: #6b7480; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
@@ -99,6 +104,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--muted); }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
 .big { font-size: 20px; font-weight: 600; color: var(--text); }
+.stack.cats { height: 16px; }
+.stack.cats > div + div { border-left: 2px solid var(--panel); }
+.unread { background: repeating-linear-gradient(135deg, var(--c-unread) 0 3px, transparent 3px 6px) !important; }
+i.sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 7px; vertical-align: 0; flex: none; }
+.dkpath { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+.dkwhy { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.dkname .alt { color: var(--muted); font-weight: 400; }
+#dk-browse .crumbs { margin-top: 8px; }
 table.list { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px; }
 table.list th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 4px 8px 4px 0; }
 table.list td { padding: 6px 8px 6px 0; border-top: 1px solid var(--border); vertical-align: middle; }
@@ -180,7 +193,11 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
 
   <section id="storage" class="page" data-page="storage">
     <h2>Storage</h2>
-    <div id="st-body" class="empty">Loading…</div>
+    <div id="dk-head" class="empty">Loading…</div>
+    <div class="msg" id="dk-msg"></div>
+    <div id="dk-big"></div>
+    <div id="dk-browse"></div>
+    <div id="st-body"></div>
   </section>
 
   <section id="transfers" class="page" data-page="transfers">
@@ -955,22 +972,8 @@ async function loadStorage(fresh) {
 // Separate from loading, so FitFast can redraw it once it knows which games are extracted.
 function renderStorage() {
   if (!storage) return;
-  const s = storage, other = Math.max(0, s.used - s.share), pct = n => s.total ? (100 * n / s.total).toFixed(2) + "%" : "0";
-  const top = s.folders.slice(0, 8), max = top.length ? top[0].size || 1 : 1;
-  $("st-body").className = "";
+  const s = storage;
   $("st-body").innerHTML = `
-    <div><span class="big">${bytes(s.free)}</span> <span class="meta">free of ${bytes(s.total)} · ${s.total ? Math.round(100 * s.free / s.total) : 0}% free</span></div>
-    <div class="stack"><div class="share" style="width:${pct(s.share)}"></div><div class="other" style="width:${pct(other)}"></div></div>
-    <div class="legend">
-      <span><i style="background:var(--accent)"></i>Shared files ${bytes(s.share)}</span>
-      <span><i style="background:var(--muted);opacity:.55"></i>Everything else on the disk ${bytes(other)}</span>
-      <span><i style="background:var(--track)"></i>Free ${bytes(s.free)}</span>
-      ${s.partN ? `<span>${s.partN} unfinished upload${s.partN === 1 ? "" : "s"} kept for resuming: ${bytes(s.partials)}</span>` : ""}
-    </div>
-    ${top.length ? `<table class="list"><tr><th>Largest in the share</th><th class="num opt">Files</th><th class="num">Size</th></tr>${top.map(f => `
-      <tr><td class="name">${f.dir ? `<a class="dir" data-go="${esc(f.name)}">${esc(f.name)}</a>` : esc(f.name)}
-        <div class="minibar"><div style="width:${(100 * f.size / max).toFixed(1)}%"></div></div></td>
-        <td class="num opt">${f.files}</td><td class="num">${bytes(f.size)}</td></tr>`).join("")}</table>` : ""}
     ${s.archives.length ? `<h3>Leftover .rar archives · ${bytes(s.archives.reduce((n, a) => n + a.size, 0))}</h3>
       <div class="meta">What a game leaves behind once it's extracted. Deleting removes only the .rar volumes.</div>
       <table class="list">${s.archives.map(a => `<tr>
@@ -978,8 +981,131 @@ function renderStorage() {
           <div class="facts">${a.extracted ? `${bytes(a.extracted)} of extracted files beside them` : "nothing extracted beside them"}</div></td>
         <td class="num opt">${a.files} file${a.files === 1 ? "" : "s"}</td><td class="num">${bytes(a.size)}</td>
         <td class="act"><button class="small danger" data-arch="${esc(a.name)}">Delete</button></td></tr>`).join("")}</table>` : ""}
-    <div class="meta" style="margin-top:8px;overflow-wrap:anywhere">Sharing <code>${esc(s.root)}</code></div>`;
+    <div class="meta" style="margin-top:14px;overflow-wrap:anywhere">Sharing <code>${esc(s.root)}</code>${s.partN ?
+      ` · ${s.partN} unfinished upload${s.partN === 1 ? "" : "s"} kept for resuming: ${bytes(s.partials)}` : ""}</div>`;
 }
+
+// ── disk: where the space goes ───────────────────────────────────────────────
+// The server scans the whole disk the share is on (GET /api/disk) and keeps a
+// pruned tree. The page shows the split by category, the biggest things, and one
+// folder of the tree at a time (#/storage/<absolute path>), with Delete wherever
+// the server says it's safe and, everywhere else, why not.
+const CATS = [["share", "Shared files"], ["leftover", "PC migration copies"], ["apps", "Games and apps"], ["cache", "Caches"],
+  ["home", "Other files in your home"], ["system", "System"]];
+const catColor = c => CATS.some(([k]) => k === c) ? `var(--c-${c})` : "var(--c-unread)";
+let disk = null, dkTimer = null, dkKey = "", dkScroll = false;
+const dkItems = new Map();
+const dkMsg = (t, err) => { $("dk-msg").textContent = t || ""; $("dk-msg").className = "msg" + (err ? " err" : ""); };
+// #/storage/home/me: the folder Browse shows, as an absolute path ("" for the top).
+const dkPath = () => { const h = hashRest(); return h.startsWith("storage/") ? "/" + decodeURIComponent(h.slice(8)).replace(/^\/+|\/+$/g, "") : ""; };
+function dkGo(p) { location.hash = "#/storage" + (p && (!disk || p !== disk.top) ? p.split("/").map(enc).join("/") : ""); }
+
+async function loadDisk() {
+  clearTimeout(dkTimer);
+  let d;
+  try { d = await api("GET", "/api/disk?path=" + enc(dkPath())); }
+  catch (e) { $("dk-head").innerHTML = `<div class="msg err">Couldn't read the disk: ${esc(e.message)}</div>`; d = null; }
+  if (d) { disk = d; renderDisk(); }
+  if (page === "storage") dkTimer = setTimeout(loadDisk, d && d.scanning ? 1500 : 15000);
+}
+
+function dkRow(it, max, opts) {
+  dkItems.set(it.path, it);
+  const open = it.dir && !it.denied && it.kids > 0, name = opts.big ? (it.label || it.name) : it.name;
+  const alt = !opts.big && it.label && it.label !== it.name ? ` <span class="alt">· ${esc(it.label)}</span>` : "";
+  // Outside the home everything stays; the folder says so once rather than every row.
+  const why = !it.del && it.why && (opts.big || !/^outside your home/.test(it.why)) ? `<div class="dkwhy">Stays: ${esc(it.why)}</div>` : "";
+  const act = it.del ? `<button class="small danger" data-dkdel="${esc(it.path)}">${it.steam ? "Uninstall" : "Delete"}</button>`
+    : it.action === "nixos" ? `<a class="btn" href="#/nixos">Clean up</a>` : "";
+  return `<tr><td class="name"><div class="dkname"><i class="sw" style="background:${catColor(it.cat)}"></i>${open || opts.big && it.dir
+      ? `<a class="dir" data-dk="${esc(open ? it.path : it.path.replace(/\/[^/]*$/, "") || "/")}">${esc(name)}</a>` : esc(name)}${alt}${
+      it.denied ? ` <span class="badge s-muted">only ${esc(it.owner || "another user")} can read it</span>` : ""}</div>
+    ${opts.big && it.note ? `<div class="facts" style="margin-top:2px">${esc(it.note)}</div>` : ""}
+    ${opts.big ? `<div class="dkpath">${esc(it.path)}</div>` : ""}${why}
+    <div class="minibar"><div style="width:${max ? Math.max(0.5, 100 * it.size / max).toFixed(1) : 0}%;background:${catColor(it.cat)}"></div></div></td>
+    ${opts.big ? "" : `<td class="num opt">${it.dir ? it.files.toLocaleString() : ""}</td>`}
+    <td class="num">${it.denied ? "?" : bytes(it.size)}</td><td class="act">${act}</td></tr>`;
+}
+
+function renderDisk() {
+  const d = disk; if (!d) return;
+  const pct = n => d.total ? (100 * n / d.total).toFixed(2) + "%" : "0";
+  const cats = CATS.map(([k, label]) => ({ k, label, size: (d.cats || {})[k] || 0 })).filter(c => c.size > 0);
+  const unread = d.unmeasured || 0;
+  const scan = d.scanning ? `Scanning the disk… ${d.scanning.files.toLocaleString()} files, ${bytes(d.scanning.bytes)} so far` +
+      (d.scanned ? " (what's below is from the last scan)" : "")
+    : d.scanned ? `Scanned ${ago(d.scanned)} ago, in ${Math.round(d.took)} s` : d.error ? `The scan failed: ${esc(d.error)}` : "";
+  $("dk-head").className = "";
+  $("dk-head").innerHTML = `
+    <div><span class="big">${bytes(d.free)}</span> <span class="meta">free of ${bytes(d.total)} · ${d.total ? Math.round(100 * d.free / d.total) : 0}% free · ${bytes(d.used)} used</span></div>
+    ${d.cats ? `<div class="stack cats">${cats.map(c => `<div style="width:${pct(c.size)};background:var(--c-${c.k})" title="${esc(c.label)}: ${bytes(c.size)}"></div>`).join("")}${
+      unread > 0 ? `<div class="unread" style="width:${pct(unread)}" title="Not readable here: ${bytes(unread)}"></div>` : ""}</div>
+    <div class="legend">${cats.map(c => `<span><i style="background:var(--c-${c.k})"></i>${esc(c.label)} ${bytes(c.size)}</span>`).join("")}
+      ${unread > 0 ? `<span><i class="unread"></i>Not readable here ${bytes(unread)}</span>` : ""}
+      <span><i style="background:var(--track)"></i>Free ${bytes(d.free)}</span></div>`
+    : `<div class="stack"><div style="width:${pct(d.used)};background:var(--c-unread)"></div></div>`}
+    <div class="row" style="margin-top:6px"><span class="meta">${scan}</span>${d.scanning ? "" : `<button class="small" data-dkscan>Scan again</button>`}</div>`;
+  if (!d.cats) { $("dk-big").innerHTML = $("dk-browse").innerHTML = ""; return; }
+
+  const big = (d.biggest || []).slice();
+  if (unread >= 256 * 1024 * 1024) big.push({ path: "", name: "Not readable here", label: "Not readable here", size: unread, cat: "unread",
+    note: `Folders only another user (root) can read, so the scan can't measure them: ${(d.denied || []).map(p => d.home && p.startsWith(d.home + "/")
+      ? "~" + p.slice(d.home.length) : p).join(", ")}${d.deniedN > (d.denied || []).length ? ", …" : ""}. Their space is what's used but not counted above.` });
+  big.sort((a, b) => b.size - a.size);
+  const dir = d.dir, key = JSON.stringify([big, dir, d.missing]);
+  if (key === dkKey) return;
+  dkKey = key;
+  dkItems.clear();
+  const bmax = big.length ? big[0].size : 0;
+  $("dk-big").innerHTML = big.length ? `<h3>Biggest things on the disk</h3>
+    <table class="list">${big.map(it => it.path ? dkRow(it, bmax, { big: true }) : `<tr><td class="name"><div class="dkname"><i class="sw unread"></i>${esc(it.label)}</div>
+      <div class="facts" style="margin-top:2px">${esc(it.note)}</div>
+      <div class="minibar"><div class="unread" style="width:${(100 * it.size / bmax).toFixed(1)}%"></div></div></td><td class="num">${bytes(it.size)}</td><td class="act"></td></tr>`).join("")}</table>` : "";
+
+  let browse = `<h3 id="dk-browse-h">Browse the disk</h3>`;
+  if (dir) {
+    const top = d.top, p = dir.item.path, rel = p === top ? [] : p.slice(top === "/" ? 1 : top.length + 1).split("/");
+    browse += `<div class="crumbs"><a class="crumb" data-dk="${esc(top)}">${esc(top === "/" ? "Disk (/)" : top)}</a>${rel.map((seg, i) =>
+      `<span class="sep">/</span><a class="crumb" data-dk="${esc((top === "/" ? "" : top) + "/" + rel.slice(0, i + 1).join("/"))}">${esc(seg)}</a>`).join("")}
+      <span class="meta" style="margin-left:8px">${bytes(dir.item.size)}${dir.item.label ? " · " + esc(dir.item.label) : ""}</span></div>
+      ${dir.item.note ? `<div class="facts">${esc(dir.item.note)}</div>` : ""}
+      ${p !== d.home && !p.startsWith(d.home + "/") ? `<div class="dkwhy">Outside your home folder: the system's own, so nothing here is deleted from the page.</div>` : ""}`;
+    const kids = dir.kids || [], kmax = dir.item.size || 1;
+    browse += kids.length || dir.rest.n ? `<table class="list"><tr><th>Name</th><th class="num opt">Files</th><th class="num">Size</th><th></th></tr>
+      ${kids.map(it => dkRow(it, kmax, {})).join("")}
+      ${dir.rest.n ? `<tr><td class="name meta">${dir.rest.n.toLocaleString()} smaller item${dir.rest.n === 1 ? "" : "s"}${kids.length ? "" : " (nothing here is 1 MB or more)"}</td>
+        <td class="opt"></td><td class="num">${bytes(dir.rest.size)}</td><td></td></tr>` : ""}</table>`
+      : `<div class="empty" style="margin-top:8px">${dir.item.denied ? "The homelab can't read inside this folder." : "Nothing inside."}</div>`;
+  } else if (d.missing) {
+    browse += `<div class="empty" style="margin-top:8px">${esc(d.missing)} isn't in the scan: it's gone, or too small to keep. <a class="dir" data-dk="${esc(d.top)}">Back to the top</a></div>`;
+  }
+  $("dk-browse").innerHTML = browse;
+  if (dkScroll) { dkScroll = false; $("dk-browse-h").scrollIntoView({ behavior: "smooth", block: "start" }); }
+}
+
+$("storage").addEventListener("click", async e => {
+  const o = e.target.closest("[data-dk]");
+  if (o) { e.preventDefault(); dkScroll = !!o.closest("#dk-big"); dkGo(o.dataset.dk); return; }
+  if (e.target.closest("[data-dkscan]")) {
+    try { await api("POST", "/api/disk/scan"); } catch (err) { dkMsg(err.message, true); }
+    loadDisk(); return;
+  }
+  const b = e.target.closest("button[data-dkdel]"); if (!b) return;
+  const it = dkItems.get(b.dataset.dkdel); if (!it) return;
+  const what = it.label && it.label !== it.name ? `"${it.label}" (${it.path})` : it.path;
+  const ask = it.steam
+    ? `Uninstall the Steam game ${what}?\n\nIts files (${bytes(it.size)}) and Steam's record of it go; its saves stay. If Steam is open, restart it afterwards.`
+    : `Delete ${it.dir ? "the folder" : "the file"} ${what}${it.dir ? " and everything in it" : ""}?\n\nThat frees about ${bytes(it.size)}.` +
+      (it.note ? `\n${it.note}` : "");
+  if (!confirm(ask + "\n\nThis can't be undone.")) return;
+  b.disabled = true; b.textContent = it.steam ? "Uninstalling…" : "Deleting…";
+  try {
+    const r = await api("POST", "/api/disk/delete?path=" + enc(it.path));
+    dkMsg(`${r.steam ? "Uninstalled " + r.steam : "Deleted " + (it.label || it.name)} and freed ${bytes(r.freed)}.`);
+  } catch (err) { dkMsg(err.message, true); b.disabled = false; b.textContent = it.steam ? "Uninstall" : "Delete"; }
+  dkKey = "";
+  loadDisk(); loadStorage(true); loadFiles(true);
+});
 
 // ── archive cleanup ──────────────────────────────────────────────────────────
 let ffGames = [];
@@ -1123,6 +1249,7 @@ window.addEventListener("hashchange", () => {
   const was = page;
   if (!showPage()) return;
   if (page === "files") { flMsg(""); loadFiles(true); }
+  if (page === "storage") { if (was !== "storage") dkMsg(""); loadDisk(); }
   if (page === "nixos" && was !== "nixos") loadNixos();
   if (page === "overview") renderOverview();
 });
@@ -2192,7 +2319,8 @@ function renderOverview() {
   const s = storage;
   const low = s && s.total && s.free / s.total < 0.1;
   t.push(tile("storage", "Storage", s ? bytes(s.free) + " free" : "…",
-    s ? `of ${bytes(s.total)} · the share uses ${bytes(s.share)}` +
+    s ? `of ${bytes(s.total)} · ${disk && disk.biggest && disk.biggest.length
+      ? `biggest: ${esc(disk.biggest[0].label || disk.biggest[0].name)} ${bytes(disk.biggest[0].size)}` : `the share uses ${bytes(s.share)}`}` +
       `<div class="minibar"><div style="width:${s.total ? (100 * (s.total - s.free) / s.total).toFixed(1) : 0}%"></div></div>` : "",
     low ? `<span class="badge s-bad">low</span>` : ""));
   setCount("storage", low ? "low" : "", "bad");
@@ -2252,6 +2380,7 @@ async function loop() {
   setTimeout(loop, ffBusy || openLogs.size || trActive || uploading || nxBusy || ndBusy ? 1000 : 5000);
 }
 showPage();
+if (page === "storage") loadDisk();
 loop();
 </script>
 </body>

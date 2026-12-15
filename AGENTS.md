@@ -13,6 +13,8 @@ server/            Go server (port 8080): file API, CD updates, service supervis
   update.go        CD: POST /api/update -> git pull, then rebuild+exit 75 or reconcile services
   services.go      the reconciler: homelab.json -> running processes, /svc/<name>/ proxy
   storage.go       GET /api/storage (disk, folder sizes, .rar folders) and /api/transfers (live, read from file offsets)
+  disk.go          GET /api/disk: the whole disk the share is on, scanned in the background (labels, categories,
+                   biggest list, a browsable tree); POST /api/disk/delete with its safety checks (see "Storage")
   folders.go       GET /zip (folder as a stored zip, streamed; skip=archives for extracted files only),
                    POST /api/archives/delete (RAR volumes only), POST /api/extracted/delete (all but the download)
   web.go, web/     the homelab page (single embedded index.html, vanilla JS, no CDN). One page per area
@@ -232,6 +234,22 @@ The owner asked for an APK so their old Galaxy A72 lends storage to the homelab,
 - **Tested on an Android 14 emulator** (2026-12-11, API 34 `default` image, KVM; a fake homelab answering hello and `/dl`): the folder picker grant and `shared/` over WebDAV (listing, full and ranged reads match, every write 403), and self-update 1.2 → test build → 1.3 with no tap in ~4 s, the service back after it and the share kept.
 - **Browsing a phone from the page** (2026-12-11, owner's ask): **Files** on a phone's card (Followers → Phones) lists its top level (`internal/`, `shared/`) and opens folders; files download as they are, folders as a stored zip. The nodes service does it (`nodesvc/phonefs.py`: `GET /api/phones/<name>/ls|file|zip/<path>`), with the token it holds: the page never sees it. Read-only, Range passes through, 409 while the phone is offline. Tested with a fake phone answering like `Dav.kt` (`TestPhoneFiles`) and through the Go proxy in headless Chrome.
 - **Not yet:** mounting phones on the master (phase 2, with the followers). rclone interop is untested.
+
+## Storage: the whole disk (`server/disk.go`, 2026-12-15)
+The owner couldn't see what filled the box: the old view counted only the share's visible files (7.7 GB of 170 GB used) and called the rest "everything else". They asked for that visibility and an easy way to delete what they don't need.
+- **The scan** walks the filesystem the share is on (from its mount top, one device), on a locked thread at nice 19 and idle I/O class. It counts allocated blocks (like du) and each hard link once, keeps the 40 largest entries ≥ 1 MiB per folder, and flags folders it can't read, git repositories and GTA VI up the tree. The box: 815k files in ~80 s, 220 MB peak RSS, handed back after (`debug.FreeOSMemory`).
+  - **When:** the first `GET /api/disk`, then when it's older than 15 min or after a delete (other deletes call `diskChanged`). Nothing scans at startup or from the Overview.
+- **Places** (`diskPlaces`): patterns over `~` (the server user's home), `@` (the share) and `%repo`, first match wins. A place gives a label and note, a category, `Unit` (one item in the biggest list), `Open` (look inside), `Opaque` (keep nothing inside: the Nix store) and `Keep`, the reason it stays (`Deep`: for everything under it too). Steam games are found by `steamapps/common/<dir>` and named from `appmanifest_*.acf`. The active Camoufox is read from camoufox's `config.json`.
+- **Deleting** (`POST /api/disk/delete?path=<absolute>`) refuses:
+  - anything outside the home or the share, and any `Keep` place or what's under a `Deep` one;
+  - a path holding a literal kept place;
+  - anything not owned by the homelab's user;
+  - a busy service path or an upload in progress;
+  - anything that, walked again just before deleting, holds a `.git`, a GTA VI name or another user's folder.
+
+  Read-only folders (Go's module cache) are made writable first. A Steam game also loses its manifest and `shadercache/<appid>`.
+- **Root-owned folders show as "Not readable here"**: used minus measured, named by `deniedView` (the owner's own first). On the box that was the PC migration copy `.pc` (66 GB) and `.migration*`, made by root during the migration; the homelab can measure and delete them only once they belong to the homelab's user.
+- **Tests:** `server/disk_test.go` builds a fake home (Steam, Flatpak data, code, GTA VI, Camoufox, hard links, sparse and unreadable files). The page was driven in headless Chrome over CDP: against the box's real disk (read-only, a second server on :18080 behind an SSH tunnel) and against a fake tree on tmpfs (Uninstall, refusals).
 
 ## Copies onto a follower from the page (`nodes/tools/copy-agent.py`, 2026-12-05)
 The owner asked to follow, pause and throttle a big copy (GTA VI's installed folder, 224 GB, from the PC onto node1) from the page.
