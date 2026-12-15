@@ -95,6 +95,9 @@ pre { background: var(--code); border: 1px solid var(--border); border-radius: 7
 .parts table { width: 100%; border-collapse: collapse; }
 .parts td { padding: 3px 6px 3px 0; border-top: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
 .parts td.num { text-align: right; white-space: nowrap; color: var(--muted); }
+.updates { margin-top: 6px; font-size: 13px; }
+.updates .upd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.updates > .meta { margin-top: 4px; }
 details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-top: 6px; }
 .links { font-family: ui-monospace, monospace; font-size: 12px; }
 .empty { color: var(--muted); font-size: 14px; }
@@ -249,6 +252,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
       <button id="ff-download">Download now</button>
       <label><input type="checkbox" id="ff-extract" checked> Extract when done</label>
       <label><input type="checkbox" id="ff-delete"> Delete archives after</label>
+      <label title="FitGirl pages list game updates made by others. Those on a supported host download into the game's Updates folder; the others wait for links you paste. Finished games' pages are checked again every 12 hours."><input type="checkbox" id="ff-updates" checked> Game updates</label>
       <label title="Downloads the parts from the last one back: for splitting a package with a follower that starts from the first"><input type="checkbox" id="ff-reverse"> From the last file</label>
       <label id="ff-where-wrap" hidden title="A follower downloads onto its own disk, and carries on if it leaves home">Download on
         <select id="ff-where"><option value="">this server</option></select></label>
@@ -685,6 +689,7 @@ async function loadFitFast() {
         ${canPause ? `<button class="small" data-act="pause" data-id="${g.id}">Pause</button>` : ""}
         ${g.state === "paused" ? `<button class="small" data-act="resume" data-id="${g.id}">Resume</button>` : ""}
         ${(c.failed || c.error || g.state === "failed") ? `<button class="small" data-act="retry" data-id="${g.id}">Retry</button>` : ""}
+        ${g.page && ["done", "failed"].includes(g.state) ? `<button class="small" data-act="check" data-id="${g.id}" ${g.checking ? "disabled" : ""} title="Reads its FitGirl page again for new updates (done by itself every 12 hours)">${g.checking ? "Checking…" : "Check for updates"}</button>` : ""}
         ${canGet ? `<button class="small" data-getx="${esc(g.folder)}" title="Downloads them into a folder you pick on this computer">Download extracted${ex ? " (" + bytes(ex.extracted) + ")" : ""}</button>` : ""}
         ${canDropEx ? `<button class="small danger" data-xdel="${esc(g.folder)}">Delete extracted files (${bytes(ex.extracted)})</button>` : ""}
         ${arch ? `<button class="small danger" data-arch="${esc(g.folder)}">Delete .rar archives (${bytes(arch.size)})</button>` : ""}
@@ -694,8 +699,10 @@ async function loadFitFast() {
       <div class="facts">${esc(facts.join(" · "))}</div>
       ${g.message ? `<div class="facts">${esc(g.message)}</div>` : ""}
       ${g.error ? `<div class="facts s-bad">${esc(g.error)}</div>` : ""}
+      ${g.newer ? `<div class="facts s-warn">Its FitGirl page has a newer repack now: ${esc(g.newer)}. Add the page again to download it (into its own folder).</div>` : ""}
+      ${renderUpdates(g)}
       ${parts ? `<details data-parts="${g.id}" ${openParts.has(g.id) ? "open" : ""}><summary>Parts</summary><div class="parts"><table>${
-        g.parts.map(p => `<tr><td>${esc(p.filename)}${p.error && p.state !== "done" ? `<div class="s-bad">${esc(p.error)}</div>` : ""}</td>
+        g.parts.map(p => `<tr><td>${p.sub ? `<span class="meta">${esc(p.sub)}/</span>` : ""}${esc(p.filename)}${p.error && p.state !== "done" ? `<div class="s-bad">${esc(p.error)}</div>` : ""}</td>
           <td class="num">${esc(p.host || "")}${p.fallback ? ` <span class="s-warn">(fallback)</span>` : ""}</td>
           <td class="num">${esc(p.state)}</td>
           <td class="num">${p.total ? (p.state === "done" ? bytes(p.total) : `${(100 * p.completed / p.total).toFixed(0)}%`) : ""}</td>
@@ -704,17 +711,61 @@ async function loadFitFast() {
   }
   $("ff-games").innerHTML = html;
 }
+// A game's updates, as its FitGirl page lists them: FitGirl's own "or" and
+// "and then" between them, since the box mixes alternatives and steps. Those on
+// a supported host download into <game>/Updates/<update>/; one behind a link
+// protector is opened here in the browser, and the links it gives are pasted back.
+const updClass = { extracted: "s-ok", downloaded: "s-ok", "in the game's folder": "s-ok", downloading: "s-warn", queued: "s-muted", failed: "s-bad", "needs links": "s-warn", "not downloaded": "s-muted" };
+const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return "link"; } };
+function renderUpdates(g) {
+  const ups = g.updates || [];
+  if (!ups.length) return g.check_error ? `<div class="facts s-bad">Update check: ${esc(g.check_error)}</div>` : "";
+  const open = ["done", "failed"].includes(g.state) || (!g.counts.done && ["queued", "paused"].includes(g.state));
+  const waiting = ups.filter(u => u.state === "needs links").length;
+  const rows = ups.map(u => {
+    const links = u.links.filter(l => /^https?:\/\//i.test(l));
+    const acts = [];
+    if (!u.direct) acts.push(...links.map(l => `<a href="${esc(l)}" target="_blank" rel="noopener noreferrer">Open on ${esc(hostOf(l))}</a>`));
+    if (open && !u.direct && u.state !== "downloaded" && u.state !== "extracted") acts.push(`<button class="small" data-act="updlinks" data-id="${g.id}" data-key="${esc(u.key)}">Paste its links</button>`);
+    if (open && u.direct && u.state === "not downloaded") acts.push(`<button class="small" data-act="update" data-id="${g.id}" data-key="${esc(u.key)}">Download</button>`);
+    const facts = [u.source ? "by " + u.source : "", u.parts ? `${u.done}/${u.parts} files` : "", u.folder ? "→ " + u.folder : ""].filter(Boolean);
+    const later = u.found && g.created && u.found - g.created > 3600 ? ` <span class="badge s-warn">new ${esc(new Date(u.found * 1000).toLocaleDateString())}</span>` : "";
+    return `${u.join ? `<div class="meta">${esc(u.join)}</div>` : ""}
+      <div class="upd"><span>${esc(u.name)}</span>${later} <span class="badge ${updClass[u.state] || "s-muted"}">${esc(u.state)}</span>
+        ${facts.length ? `<span class="meta">${esc(facts.join(" · "))}</span>` : ""} ${acts.join(" ")}</div>`;
+  }).join("");
+  const checked = g.checked ? `Page checked ${esc(new Date(g.checked * 1000).toLocaleString())}.` : "";
+  return `<details data-upds="${g.id}" ${openUpds.has(g.id) || waiting ? "open" : ""}><summary>Updates (${ups.length})${waiting ? ` · ${waiting} waiting for links` : ""}</summary>
+    <div class="updates">${rows}
+      <div class="meta">${checked} Updates aren't part of the repack: apply them over the installed game, in the order the page gives.${g.with_updates ? "" : " Added with updates off: press Download on one to get it."}</div>
+      ${g.check_error ? `<div class="facts s-bad">Update check: ${esc(g.check_error)}</div>` : ""}</div></details>`;
+}
+const openUpds = new Set();
+$("ff-games").addEventListener("toggle", e => {
+  const u = e.target.dataset && e.target.dataset.upds;
+  if (u) { e.target.open ? openUpds.add(u) : openUpds.delete(u); }
+}, true);
 $("ff-games").addEventListener("toggle", e => {
   const id = e.target.dataset && e.target.dataset.parts; if (!id) return;
   e.target.open ? openParts.add(id) : openParts.delete(id);
 }, true);
 $("ff-games").addEventListener("click", async e => {
   const b = e.target.closest("button[data-act]"); if (!b) return;
-  const { act, id } = b.dataset;
+  const { act, id, key } = b.dataset;
   if (act === "remove" && !confirm("Remove this download from the queue? Files already downloaded stay on the server.")) return;
+  let text = null;
+  if (act === "updlinks") {
+    text = prompt("Paste the links the update's page gave you (FuckingFast, BuzzHeavier, DataNodes):");
+    if (!text || !text.trim()) return;
+  }
   b.disabled = true;
   try {
     if (act === "remove") await api("DELETE", `${FF}/api/downloads/${id}`);
+    else if (act === "update" || act === "updlinks") {
+      const r = await api("POST", `${FF}/api/downloads/${id}/update`, text === null ? { key } : { key, text });
+      ffMsg(r.added ? `Added ${r.added} file${r.added === 1 ? "" : "s"}: the update downloads now.` : "Nothing new to download in those links.");
+    }
+    else if (act === "check") { await api("POST", `${FF}/api/downloads/${id}/check`, {}); ffMsg("Reading its FitGirl page…"); }
     else await api("POST", `${FF}/api/downloads/${id}/${act}`, {});
   } catch (err) { ffMsg(err.message, true); }
   loadFitFast();
@@ -730,7 +781,7 @@ $("ff-limit-set").addEventListener("click", async () => {
 // package (the folder it lands in), then queue it. "Download now" skips the
 // review; links that only get a name once resolved are still checked first.
 let grab = null;   // { id, auto, unpicked: Set of sources, nameTouched, timer, job }
-const ffOpts = () => ({ extract: $("ff-extract").checked, delete_archives: $("ff-delete").checked, reverse: $("ff-reverse").checked });
+const ffOpts = () => ({ extract: $("ff-extract").checked, delete_archives: $("ff-delete").checked, reverse: $("ff-reverse").checked, updates: $("ff-updates").checked });
 const jobActive = j => ["queued", "scraping", "resolving"].includes(j.phase);
 const itemState = it => it.status === "done" ? ["online", "s-ok"]
   : it.status === "error" ? [/not found|removed/i.test(it.error || "") ? "offline" : "failed", "s-bad"]
@@ -834,6 +885,12 @@ function renderGrabFoot() {
   if (sized.length) bits.push(bytes(size) + (sized.length < picked.length ? ` (${picked.length - sized.length} without a size)` : ""));
   const notes = [];
   if (j.ignored && j.ignored.length) notes.push(["Left out links from hosts without a plugin: " + j.ignored.join(", ") + ".", ""]);
+  if (j.updates && j.updates.length) {
+    const direct = j.updates.filter(u => u.direct).length;
+    notes.push([`The page lists ${j.updates.length} game update${j.updates.length === 1 ? "" : "s"} (not in the list above). They stay with the package: ` +
+      (direct ? `${direct} download${direct === 1 ? "s" : ""} with it (with "Game updates" ticked), ` : "") +
+      (j.updates.length > direct ? `${j.updates.length - direct} behind a link protector wait${j.updates.length - direct === 1 ? "s" : ""} for links you paste on its card.` : "into its Updates folder."), ""]);
+  }
   if (j.error) notes.push([j.error, "s-bad"]);
   if (g.auto) notes.push([j.queued ? "Queued: it's in the list below." : "It starts downloading by itself once the links are checked.", ""]);
   else if (!active && urls.length) notes.push(["Direct links expire, so copied ones are for using soon.", ""]);

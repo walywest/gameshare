@@ -124,6 +124,10 @@ class Job:
         # checked: {"extract": bool, "delete_archives": bool}.
         self.autostart: dict | None = None
         self.queued: str | None = None  # the download it was queued as
+        # A FitGirl page's: queued along with the links picked from it.
+        self.page: str | None = None
+        self.updates: list[dict] = []
+        self.release: str | None = None
 
     # Handles are registered so cancel() can kill their browser processes.
     def _track(self, handle) -> bool:
@@ -167,7 +171,10 @@ class Job:
                     "error": self.error, "created": self.created,
                     "finished": self.finished, "counts": counts, "items": items,
                     "ignored": self.ignored, "autostart": self.autostart is not None,
-                    "queued": self.queued}
+                    "queued": self.queued,
+                    "updates": [{"name": u.get("name"), "direct": bool(u.get("direct")),
+                                 "join": u.get("join") or "", "source": u.get("source") or ""}
+                                for u in self.updates]}
 
 
 class JobStore:
@@ -260,6 +267,7 @@ def _scrape(job: Job, page_url: str) -> list[str] | None:
             job._untrack(scraper)
     with job.lock:
         job.title = result.title
+        job.page, job.updates, job.release = page_url, list(result.updates), result.release
     return result
 
 
@@ -366,7 +374,8 @@ def _autostart(job: Job) -> None:
                            bool(opts.get("delete_archives", False)), title,
                            names={it.source: it.filename for it in items},
                            mirrors={it.source: it.mirrors for it in items if it.mirrors},
-                           reverse=bool(opts.get("reverse", False)))
+                           reverse=bool(opts.get("reverse", False)),
+                           with_updates=bool(opts.get("updates", True)))
     except ValueError as e:
         with job.lock:
             job.error = str(e)
@@ -468,7 +477,7 @@ def load_password() -> str:
 
 MANAGER = None          # app.manager.Manager, when started with --root
 BROWSER = {"installing": False, "status": "", "error": None}
-_DL_PATH = re.compile(r"^/api/downloads/([A-Za-z0-9_-]{6,40})(?:/(pause|resume|retry))?$")
+_DL_PATH = re.compile(r"^/api/downloads/([A-Za-z0-9_-]{6,40})(?:/(pause|resume|retry|check|update))?$")
 
 
 def _install_browser() -> None:
@@ -639,7 +648,9 @@ class Handler(BaseHTTPRequestHandler):
             extract = _flag(data, "extract", True)
             delete = _flag(data, "delete_archives", False)
             reverse = _flag(data, "reverse", False)   # from the last part back
+            with_updates = _flag(data, "updates", True)
             title, names, mirrors = None, None, None
+            updates, release = None, None
             if data.get("job"):
                 job = JOBS.get(str(data["job"]))
                 if job is None:
@@ -653,6 +664,9 @@ class Handler(BaseHTTPRequestHandler):
                     names = {it.source: it.filename for it in items if it.filename}
                     mirrors = {it.source: it.mirrors for it in items if it.mirrors}
                     title = str(data.get("title") or "").strip()[:200] or job.title
+                    # Checked from a FitGirl page: the game keeps it, for its
+                    # updates now and its update checks later.
+                    page, updates, release = job.page, job.updates, job.release
                 if not links:
                     return self._json(HTTPStatus.BAD_REQUEST, {"error": "no links picked"})
             else:
@@ -668,7 +682,8 @@ class Handler(BaseHTTPRequestHandler):
                     # links): check them first, then queue. The package is named
                     # from them, which is the folder it lands in.
                     job = Job(text)
-                    job.autostart = {"extract": extract, "delete_archives": delete, "reverse": reverse}
+                    job.autostart = {"extract": extract, "delete_archives": delete, "reverse": reverse,
+                                     "updates": with_updates}
                     try:
                         self._start_job(job)
                     except BusyError as e:
@@ -676,7 +691,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(HTTPStatus.ACCEPTED, {"job": job.id})
             try:
                 game = MANAGER.add(page, links, extract, delete, title, names=names, mirrors=mirrors,
-                                   reverse=reverse)
+                                   reverse=reverse, updates=updates, with_updates=with_updates,
+                                   release=release)
             except ValueError as e:
                 return self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(e)})
             get_logger().info("web: download %s queued by %s", game.id, self.client_address[0])
@@ -694,12 +710,46 @@ class Handler(BaseHTTPRequestHandler):
         gid, action = m.group(1), m.group(2)
         if MANAGER.get(gid) is None:
             return self._json(HTTPStatus.NOT_FOUND, {"error": "no such download"})
+        if action == "update":
+            return self._post_update(gid, data)
+        if action == "check":
+            if not MANAGER.check(gid):
+                return self._json(HTTPStatus.CONFLICT, {"error": "it has no FitGirl page, or it's being checked"})
+            get_logger().info("web: download %s: update check by %s", gid, self.client_address[0])
+            return self._json(HTTPStatus.ACCEPTED, {"checking": True})
         ok = {"pause": MANAGER.pause, "resume": MANAGER.resume, "retry": MANAGER.retry}[action](gid)
         if not ok:
             return self._json(HTTPStatus.CONFLICT, {"error": f"can't {action} it now"})
         # Logged, so a paused game can be told from a stuck one later.
         get_logger().info("web: download %s: %s by %s", gid, action, self.client_address[0])
         return self._json(HTTPStatus.OK, {"ok": True})
+
+    def _post_update(self, gid: str, data: dict):
+        """Download one of a game's updates: {key} for one a plugin fetches,
+        {key, text} with the links someone got from a link protector."""
+        key = str(data.get("key") or "")
+        links = names = None
+        if data.get("text") is not None:
+            try:
+                # The page asks with prompt(), a one-line box: pasted lines can
+                # arrive run together, so each link starts a new one.
+                text = re.sub(r"(?<=\S)(?=https?://)", "\n", str(data.get("text") or ""))
+                page, links, _ = parse_input(text)
+            except InputError as e:
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            if page:
+                return self._json(HTTPStatus.BAD_REQUEST,
+                                  {"error": "paste the update's file links, not a FitGirl page"})
+            names = {l: n for l in links if (n := link_name(l))}
+        try:
+            n = MANAGER.add_update(gid, key, links, names)
+        except KeyError:
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "no such update (check the page again?)"})
+        except ValueError as e:
+            return self._json(HTTPStatus.CONFLICT, {"error": str(e)})
+        get_logger().info("web: download %s: update %s (%d file(s)) by %s", gid, key[:80], n,
+                          self.client_address[0])
+        return self._json(HTTPStatus.OK, {"added": n})
 
     def do_DELETE(self):
         if not self._authorized():
