@@ -313,6 +313,7 @@ FitGirl releases come as *stored* RAR volumes around `setup.exe` + `fg-*.bin`. T
 8. `FitFast-Downloader/` in the repo root is an untracked copy the owner made. Never commit or delete it.
 9. **The root password is never stored on the server or in the repo, and never printed.** Agents reach root by SSH key; the NixOS unit holds the password in memory per session only. Root never runs a file the homelab user can still write (see "NixOS unit").
 10. **Never make a system change permanent before you've verified it** (confirming an activation, or switching after a `test`). Nobody is sitting at the box.
+11. **A server test that fails in the Nix sandbox stops every service.** `devenv.nix` packages `server/` with `buildGoModule`, which runs `go test` in the sandbox (not root, a build folder on the box's ext4). Every devenv service's shell needs that package, so a failing test leaves FitFast, nixos and nodes at `starting`; the page itself still runs. On 2026-12-15 a disk test passed on tmpfs (where `t.TempDir` lives on the PC: a folder's own blocks are 0) and failed on ext4 (4 KiB). Run the server tests with `TMPDIR` on a real disk too, and don't make a test hang on exact sizes the filesystem decides.
 
 ## Testing
 
