@@ -2,8 +2,8 @@
 
 A host turns a pasted link into ``(signed_url, filename)``: a direct URL that
 aria2 can download and resume with no cookies, referer or browser fingerprint.
-Every host here sits behind Cloudflare, which is what stops JDownloader. Each
-one gets two ways past it:
+Most sit behind Cloudflare, which is what stops JDownloader (Pixeldrain has a
+plain API instead). Each one gets two ways past it:
 
 - ``fast_resolve()``: plain HTTP through curl_cffi with Chrome's TLS
   fingerprint. Cloudflare's bot check keys on that fingerprint, so this
@@ -369,7 +369,57 @@ class DataNodes(Host):
         return super().filename(url, title)
 
 
-HOSTS: tuple[Host, ...] = (FuckingFast(), BuzzHeavier(), DataNodes())
+# ── Pixeldrain ───────────────────────────────────────────────────────────────
+class Pixeldrain(Host):
+    """Probed live 2026-12-24. The one host here with a public API and no
+    Cloudflare check, so nothing needs a browser:
+
+    - /api/file/<id>/info answers JSON: name, exact size, ``can_download``, and
+      ``availability``, which is non-empty when the site wants a captcha or
+      blocks the file. That's reported, not worked around. A removed file is a
+      404 with ``"value": "not_found"``.
+    - /api/file/<id> is the file. It answers bounded Range requests (206).
+
+    /api/misc/rate_limits gave 6 GB as the free transfer limit per address.
+    One connection per file, since more wouldn't raise that.
+    Only single files (/u/<id>); albums (/l/<id>) aren't supported."""
+
+    name, label = "pixeldrain", "Pixeldrain"
+    pattern = re.compile(
+        r"^https?://(?:www\.)?pixeldrain\.com/(?:u|api/file)/([A-Za-z0-9_-]+)/?(?:[?#].*)?$", re.IGNORECASE)
+    probe = True
+    api = "https://pixeldrain.com/api/file"
+
+    def fast_resolve(self, url: str) -> tuple[str, str]:
+        m = self.pattern.match(url.strip())
+        if not m:
+            raise ResolveError("not a pixeldrain.com file link")
+        signed = f"{self.api}/{m.group(1)}"
+        try:
+            r = http_session().get(f"{signed}/info", timeout=20)
+        except Exception as e:
+            raise ResolveError(f"Pixeldrain: {type(e).__name__}: {e}") from e
+        if r.status_code == 404:
+            raise DeadLinkError("file not found on Pixeldrain (removed?)")
+        try:
+            info = r.json()
+        except Exception:
+            info = None
+        if r.status_code != 200 or not isinstance(info, dict):
+            raise ResolveError(f"Pixeldrain: HTTP {r.status_code}")
+        if info.get("availability") or not info.get("can_download", True):
+            why = info.get("availability_message") or info.get("availability") or "downloads are off for this file"
+            raise ResolveError(f"Pixeldrain won't serve it: {why}")
+        return signed, self.filename(url, str(info.get("name") or ""))
+
+    def browser(self, page, url: str, await_challenge) -> tuple[str, str, str]:
+        # A browser gets no further than the API. Ask it once more, which is
+        # enough after a network hiccup and otherwise reports the real reason.
+        signed, name = self.fast_resolve(url)
+        return name, "none", signed
+
+
+HOSTS: tuple[Host, ...] = (FuckingFast(), BuzzHeavier(), DataNodes(), Pixeldrain())
 
 
 def host_for(url: str) -> Host | None:

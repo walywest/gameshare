@@ -25,7 +25,7 @@ server/            Go server (port 8080): file API, CD updates, service supervis
 client/            gs: Bubble Tea TUI for transfers (runs in WSL). Its only homelab link is `U` (update)
 modules/fitfast/   FitFast downloader (Python), imported with git subtree (history kept)
   app/manager.py   headless server-side download engine (queue, aria2, retries, extract)
-  app/hosts.py     one plugin per file host (FuckingFast, BuzzHeavier, DataNodes): fast resolve, browser steps
+  app/hosts.py     one plugin per file host (FuckingFast, BuzzHeavier, DataNodes, Pixeldrain): fast resolve, browser steps
   app/scraper.py   FitGirl pages: FuckingFast and DataNodes links, paired by file name (pair_mirrors); game updates (parse_updates)
   app/resolver.py  shared: errors, curl_cffi session, filename helpers, the Camoufox driver
   app/web.py       HTTP API: /api/status, /api/downloads*, /api/jobs* (link grabber / check)

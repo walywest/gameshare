@@ -244,7 +244,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
   <section id="fitfast" class="page" data-page="downloads">
     <h2>Downloads</h2>
     <div class="meta">Paste links, or a whole page of text with links in it. The server gets past Cloudflare itself:
-      a Chrome fingerprint first, a stealth browser if that's refused. Supported: <b id="ff-hosts">FitGirl pages, FuckingFast, BuzzHeavier</b>.</div>
+      a Chrome fingerprint first, a stealth browser if that's refused. Supported: <b id="ff-hosts">FitGirl pages, FuckingFast, BuzzHeavier, DataNodes, Pixeldrain</b>.</div>
     <div class="meta" id="ff-status"></div>
     <textarea id="ff-text" placeholder="Paste links, a FitGirl page, or any text with links in it"></textarea>
     <div class="row">
@@ -755,7 +755,7 @@ $("ff-games").addEventListener("click", async e => {
   if (act === "remove" && !confirm("Remove this download from the queue? Files already downloaded stay on the server.")) return;
   let text = null;
   if (act === "updlinks") {
-    text = prompt("Paste the links the update's page gave you (FuckingFast, BuzzHeavier, DataNodes):");
+    text = prompt("Paste the links the update's page gave you (FuckingFast, BuzzHeavier, DataNodes, Pixeldrain):");
     if (!text || !text.trim()) return;
   }
   b.disabled = true;

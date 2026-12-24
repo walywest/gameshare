@@ -52,6 +52,9 @@ class HostMatching(unittest.TestCase):
             "https://gofile.io/d/abc": None,
             "https://datanodes.to/xvlmiva4n5bf/Game_--_fitgirl-repacks.site_--_.part1.rar": "datanodes",
             "https://datanodes.to/xvlmiva4n5bf": "datanodes",
+            "https://pixeldrain.com/u/AbCd1234": "pixeldrain",
+            "https://pixeldrain.com/api/file/AbCd1234?download": "pixeldrain",
+            "https://pixeldrain.com/l/AbCd1234": None,        # an album
         }
         for url, want in cases.items():
             h = H.host_for(url)
@@ -111,6 +114,33 @@ class DataNodes(unittest.TestCase):
     def test_filename_from_path(self):
         self.assertEqual(H.DataNodes().filename(self.URL, "Download Game part1"),
                          "Game_--_fitgirl-repacks.site_--_.part1.rar")
+
+
+class Pixeldrain(unittest.TestCase):
+    URL = "https://pixeldrain.com/u/AbCd1234"
+
+    def resolve(self, status=200, **info):
+        r = Resp(status)
+        r.json = lambda: info
+        self.session = mock.Mock(get=mock.Mock(return_value=r))
+        with mock.patch.object(H, "http_session", return_value=self.session):
+            return H.Pixeldrain().fast_resolve(self.URL)
+
+    def test_resolve(self):
+        self.assertEqual(self.resolve(name="Tool.part1.rar", can_download=True, availability=""),
+                         ("https://pixeldrain.com/api/file/AbCd1234", "Tool.part1.rar"))
+        self.assertEqual(self.session.get.call_args[0][0], "https://pixeldrain.com/api/file/AbCd1234/info")
+
+    def test_dead_link(self):
+        with self.assertRaises(DeadLinkError):
+            self.resolve(404, value="not_found")
+
+    def test_refusal_is_reported(self):
+        with self.assertRaises(ResolveError) as cm:
+            self.resolve(name="x.rar", can_download=False, availability="captcha_required",
+                         availability_message="Too many downloads")
+        self.assertNotIsInstance(cm.exception, DeadLinkError)
+        self.assertIn("Too many downloads", str(cm.exception))
 
 
 FITGIRL_PAGE = """<h1 class="entry-title">Some Game &#8211; v1.2</h1>
