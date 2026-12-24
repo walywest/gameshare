@@ -42,6 +42,7 @@ from .downloader import Aria2NotFound, Aria2RpcError, Downloader
 from .extractor import extract_all, find_unrar
 from .log import get_logger, log_exception
 from .resolve_proc import SubprocessResolver
+from . import schedule
 from .hosts import host_for
 from .resolver import DeadLinkError, common_folder_name, filename_from_fragment, sanitize_filename
 from .scrape_proc import SubprocessScraper
@@ -65,6 +66,8 @@ CHECK_GAP_S = 60.0               # at most one automatic page check per this
 # queued: waiting its turn. scraping: reading the FitGirl page. downloading.
 # paused: by hand; its aria2 downloads are paused and it gives up its turn.
 # extracting. done. failed: parts gave up or the page couldn't be read.
+# On top of these, a game can be *held* (Game.held): its schedule is closed, or
+# a scheduled game whose hours are open has the turn. See _apply_schedules.
 ACTIVE_STATES = ("queued", "scraping", "downloading", "extracting")
 BUSY_STATES = ("scraping", "downloading", "paused", "extracting")
 
@@ -176,6 +179,19 @@ class Game:
         self.check_error: str | None = None
         self.checking = False
         self.extracted: list[str] = []   # folders ("" or a part's sub) extracted without errors
+        self.schedule: dict | None = None   # when it may download (schedule.py); None: any time
+        self.held = ""                   # "" | "schedule" | "turn": kept from downloading for now
+        self.hold_applied = False        # whether aria2 was told
+
+    def parts_over(self) -> bool:
+        return bool(self.parts) and all(p.state in ("done", "failed") for p in self.parts)
+
+    def schedule_view(self) -> dict | None:
+        if not self.schedule:
+            return None
+        now = time.time()
+        return {**self.schedule, "open": schedule.is_open(self.schedule, now),
+                "change": schedule.next_change(self.schedule, now)}
 
     def saved(self) -> dict:
         state = self.state
@@ -188,7 +204,7 @@ class Game:
                 "created": self.created, "finished": self.finished,
                 "updates": self.updates, "with_updates": self.with_updates, "release": self.release,
                 "newer": self.newer, "checked": self.checked, "check_error": self.check_error,
-                "extracted": self.extracted}
+                "extracted": self.extracted, "schedule": self.schedule}
 
     @classmethod
     def load(cls, d: dict) -> "Game":
@@ -209,6 +225,7 @@ class Game:
         g.newer = d.get("newer")
         g.checked = d.get("checked")
         g.check_error = d.get("check_error")
+        g.schedule = schedule.load(d["schedule"]) if d.get("schedule") else None
         if "extracted" in d:
             g.extracted = [str(x) for x in d.get("extracted") or []]
         elif g.state == "done" and g.extract:
@@ -253,6 +270,8 @@ class Game:
                 "created": self.created, "finished": self.finished, "counts": counts,
                 "total": total, "completed": completed, "speed": speed,
                 "parts": [p.view() for p in self.parts],
+                "held": self.held if self.state in ("queued", "scraping", "downloading") else "",
+                "schedule": self.schedule_view(),
                 "page": self.page, "release": self.release, "newer": self.newer,
                 "with_updates": self.with_updates, "checked": self.checked,
                 "checking": self.checking, "check_error": self.check_error,
@@ -327,14 +346,16 @@ class Manager:
             names: dict[str, str] | None = None,
             mirrors: dict[str, list[str]] | None = None, reverse: bool = False,
             updates: list[dict] | None = None, with_updates: bool = True,
-            release: str | None = None) -> Game:
+            release: str | None = None, sched: dict | None = None) -> Game:
         """Queue a package. ``names`` maps links to filenames a link check
         found, for hosts whose links don't carry them (FitGirl's do).
         ``mirrors`` maps links to copies on other hosts, their fallbacks.
         ``reverse`` downloads the parts from the last one back. ``updates``
         are the page's game updates when it was read already (a link check);
-        ``with_updates`` downloads those a plugin can fetch."""
+        ``with_updates`` downloads those a plugin can fetch. ``sched`` is when
+        it may download (schedule.clean)."""
         g = Game(page, links, extract, delete_archives, reverse)
+        g.schedule = sched
         g.with_updates, g.release = with_updates, release
         for p in g.parts:
             if names and names.get(p.source):
@@ -396,7 +417,8 @@ class Manager:
             if g is None or g.state != "paused":
                 return False
             g.state = "downloading" if g.started else "queued"
-            gids = [p.gid for p in g.parts if p.gid and p.state == "downloading"]
+            # Held: aria2 stays paused until the hold ends.
+            gids = [p.gid for p in g.parts if p.gid and p.state == "downloading" and not g.held]
             self._changed()
         d = self.downloader
         for x in gids:
@@ -446,6 +468,67 @@ class Manager:
                 pass
         self.log.info("fitfast: removed game %s", gid)
         return True
+
+    def set_schedule(self, gid: str, data) -> bool:
+        """Change when a game may download; None is any time. The next tick
+        acts on it. Raises ValueError for a schedule that isn't valid."""
+        with self.lock:
+            g = self.get(gid)
+            if g is None or g.state in ("done", "failed"):
+                return False
+            g.schedule = schedule.clean(data, g.schedule)
+            self._changed()
+            return True
+
+    def _apply_schedules(self) -> None:
+        """Hold the games that may not download now, and let go of the others.
+
+        A scheduled game whose hours are open takes the turn from the others:
+        its hours may be over by the time a long queue gets to it. A hold
+        pauses the game's aria2 downloads, like Pause, but leaves its state
+        alone, so it ends by itself and never undoes a pause made by hand.
+        Files that are all there already are still finished and extracted."""
+        now, todo = time.time(), []
+        with self.lock:
+            waiting = [g for g in self.games
+                       if g.state in ("queued", "scraping", "downloading") and not g.parts_over()]
+            first = next((g for g in waiting if g.schedule and schedule.is_open(g.schedule, now)), None)
+            for g in self.games:
+                held = ""
+                if g.state in ("queued", "scraping", "downloading", "paused") and not g.parts_over():
+                    if not schedule.is_open(g.schedule, now):
+                        held = "schedule"
+                    elif first is not None and g is not first and g.state != "paused":
+                        held = "turn"
+                if held != g.held:
+                    if held or g.held == "schedule":
+                        self.log.info("fitfast: game %s: %s", g.id, {
+                            "schedule": "outside its hours, held", "turn": "held for a scheduled one",
+                            "": "its hours are open"}[held])
+                    g.held = held
+                if bool(held) == g.hold_applied:
+                    continue
+                if g.state == "paused":          # by hand: aria2 is paused, and stays so
+                    g.hold_applied = bool(held)
+                    continue
+                todo.append((g, bool(held), [p.gid for p in g.parts if p.gid and p.state == "downloading"]))
+        d = self.downloader
+        for g, hold, gids in todo:
+            ok = True
+            for x in gids:
+                try:
+                    if d is None:
+                        break
+                    status = d.status(x).get("status")
+                    if hold and status in ("active", "waiting"):
+                        d.pause(x)
+                    elif not hold and status == "paused":
+                        d.unpause(x)
+                except Exception as e:
+                    ok = False                   # tried again on the next tick
+                    self.log.warning("fitfast: couldn't %s a download: %s", "pause" if hold else "resume", e)
+            if ok:
+                g.hold_applied = hold
 
     def set_limit(self, mbps: float) -> None:
         with self.lock:
@@ -652,10 +735,11 @@ class Manager:
             self.stopping.wait(TICK_S)
 
     def _current(self) -> Game | None:
-        """The game whose turn it is: the first one still to finish, skipping paused ones."""
-        return next((g for g in self.games if g.state in ACTIVE_STATES), None)
+        """The game whose turn it is: the first one still to finish, skipping paused and held ones."""
+        return next((g for g in self.games if g.state in ACTIVE_STATES and not g.held), None)
 
     def _tick(self) -> None:
+        self._apply_schedules()
         with self.lock:
             g = self._current()
             if g is None:
@@ -673,10 +757,10 @@ class Manager:
             if g.page and not g.parts:
                 if not g.scraping:
                     self._spawn(self._scrape, g)
-                return
-            self._begin(g)
-        elif state == "downloading":
-            self._poll()
+            else:
+                self._begin(g)
+        # Always: another game's last files may be finishing, or be held.
+        self._poll()
 
     def _spawn(self, fn, g: Game) -> None:
         with self.lock:
@@ -856,7 +940,7 @@ class Manager:
                 g = self.get(gid)
                 if g is None or p.state != "queued" or p not in g.parts:
                     continue
-                if g.state == "paused":
+                if g.state == "paused" or g.held:
                     later = True
                 else:
                     later = False
@@ -911,7 +995,7 @@ class Manager:
                         pass
                     continue
                 p.gid, p.state = gid_, "downloading"
-                if g.state == "paused":
+                if g.state == "paused" or g.held:
                     try:
                         d.pause(gid_)
                     except Exception:
@@ -956,7 +1040,7 @@ class Manager:
         now = time.time()
         for g, p in live:
             with self.lock:
-                if p.state == "error" and now >= p.next_retry_at and g.state == "downloading":
+                if p.state == "error" and now >= p.next_retry_at and g.state == "downloading" and not g.held:
                     p.state, p.gid = "queued", None
                     self.resolve_q.put((g.id, p))
                     continue
@@ -992,11 +1076,12 @@ class Manager:
                         s.record_progress(p.source, p.filename, p.total, p.completed)
                 self._changed()
         with self.lock:
-            g = self._current()
-            ready = g is not None and g.state == "downloading" and all(
-                p.state in ("done", "failed") for p in g.parts)
+            # Not only the one whose turn it is: a game held near its end can
+            # finish while another downloads. One extraction at a time.
+            ready = None if any(g.state == "extracting" for g in self.games) else next(
+                (g for g in self.games if g.state == "downloading" and g.parts_over()), None)
         if ready:
-            self._finish(g)
+            self._finish(ready)
 
     def _finish(self, g: Game) -> None:
         with self.lock:

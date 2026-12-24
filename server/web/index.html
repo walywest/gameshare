@@ -89,6 +89,16 @@ label { font-size: 14px; display: inline-flex; gap: 6px; align-items: center; }
 .facts { color: var(--muted); font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; }
 pre { background: var(--code); border: 1px solid var(--border); border-radius: 7px; padding: 10px; font-size: 12px;
   max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; }
+.slots { position: relative; display: grid; grid-template-columns: repeat(48, 1fr); height: 34px; margin-top: 8px;
+  background: var(--track); border: 1px solid var(--border); border-radius: 7px; overflow: hidden; cursor: pointer;
+  touch-action: none; user-select: none; }
+.slots i { border-left: 1px solid transparent; }
+.slots i:nth-child(12n+1):not(:first-child) { border-left-color: var(--muted); }
+.slots i.on { background: var(--accent); }
+.slots .now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); pointer-events: none; }
+.slots.mini { height: 10px; cursor: default; touch-action: auto; border-radius: 4px; }
+.slot-hours { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 2px; }
+#ff-sched { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 10px; }
 .bar { height: 8px; background: var(--track); border-radius: 99px; overflow: hidden; margin-top: 8px; }
 .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .4s; }
 .parts { margin-top: 8px; font-size: 13px; }
@@ -139,6 +149,7 @@ h3 { font-size: 14px; margin: 16px 0 0; }
 dialog.dlg { border: 1px solid var(--border); border-radius: 16px; background: var(--panel); color: var(--text);
   padding: 18px 20px 20px; width: min(380px, calc(100% - 32px)); box-shadow: 0 24px 70px rgba(0, 0, 0, .4); }
 dialog.dlg::backdrop { background: rgba(10, 12, 16, .55); backdrop-filter: blur(4px); }
+#sc-dlg { width: min(640px, calc(100% - 32px)); }
 .dlg-head { display: flex; align-items: center; gap: 8px; }
 .dlg-head b { font-size: 16px; }
 .dlg-head button { margin-left: auto; }
@@ -254,9 +265,11 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
       <label><input type="checkbox" id="ff-delete"> Delete archives after</label>
       <label title="FitGirl pages list game updates made by others. Those on a supported host download into the game's Updates folder; the others wait for links you paste. Finished games' pages are checked again every 12 hours."><input type="checkbox" id="ff-updates" checked> Game updates</label>
       <label title="Downloads the parts from the last one back: for splitting a package with a follower that starts from the first"><input type="checkbox" id="ff-reverse"> From the last file</label>
+      <label title="Pick the hours it may download in, or a delay before it starts"><input type="checkbox" id="ff-sched-on"> Schedule</label>
       <label id="ff-where-wrap" hidden title="A follower downloads onto its own disk, and carries on if it leaves home">Download on
         <select id="ff-where"><option value="">this server</option></select></label>
     </div>
+    <div id="ff-sched" hidden></div>
     <div class="msg" id="ff-msg"></div>
     <div id="ff-linkjob"></div>
     <h3>Queue</h3>
@@ -356,6 +369,16 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
   </section>
 </main>
 </div>
+<dialog id="sc-dlg" class="dlg">
+  <h3 id="sc-title" style="margin-top:0"></h3>
+  <div id="sc-body"></div>
+  <div class="msg err" id="sc-msg"></div>
+  <div class="row">
+    <button class="primary" id="sc-save">Save</button>
+    <button id="sc-clear">Any time, start now</button>
+    <button id="sc-close">Cancel</button>
+  </div>
+</dialog>
 <dialog id="ph-dlg" class="dlg">
   <div class="dlg-head"><b>Homelab node for Android</b><span class="meta" id="ph-ver"></span>
     <button class="small" id="ph-close" aria-label="Close">✕</button></div>
@@ -660,7 +683,7 @@ async function loadFitFast() {
   if (!limitTouched) $("ff-limit").value = d.limit_mbps || 0;
   ffSpeed = d.speed || 0;
   $("ff-speed").textContent = d.speed ? "Now " + bytes(d.speed) + "/s" : "";
-  ffBusy = d.games.some(g => ["downloading", "scraping", "extracting"].includes(g.state));
+  ffBusy = d.games.some(g => !g.held && ["downloading", "scraping", "extracting"].includes(g.state));
   ffGames = d.games;
   renderStorage();
 
@@ -685,7 +708,8 @@ async function loadFitFast() {
     const canDropEx = ["done", "failed"].includes(g.state) && ex && ex.extracted > 0;
     html += `<div class="card"><div class="card-head">
         <span class="name">${esc(g.title || "Untitled")}</span>
-        <span class="badge ${gameClass[g.state] || "s-muted"}">${esc(g.state)}</span>
+        <span class="badge ${g.held ? "s-muted" : gameClass[g.state] || "s-muted"}">${g.held === "schedule" ? "scheduled" : g.held ? "waiting" : esc(g.state)}</span>
+        ${canPause || g.state === "paused" ? `<button class="small" data-sched="${g.id}">Schedule</button>` : ""}
         ${canPause ? `<button class="small" data-act="pause" data-id="${g.id}">Pause</button>` : ""}
         ${g.state === "paused" ? `<button class="small" data-act="resume" data-id="${g.id}">Resume</button>` : ""}
         ${(c.failed || c.error || g.state === "failed") ? `<button class="small" data-act="retry" data-id="${g.id}">Retry</button>` : ""}
@@ -697,6 +721,7 @@ async function loadFitFast() {
       </div>
       <div class="bar"><div style="width:${(frac * 100).toFixed(1)}%"></div></div>
       <div class="facts">${esc(facts.join(" · "))}</div>
+      ${canPause || g.state === "paused" ? schedLine(g) : ""}
       ${g.message ? `<div class="facts">${esc(g.message)}</div>` : ""}
       ${g.error ? `<div class="facts s-bad">${esc(g.error)}</div>` : ""}
       ${g.newer ? `<div class="facts s-warn">Its FitGirl page has a newer repack now: ${esc(g.newer)}. Add the page again to download it (into its own folder).</div>` : ""}
@@ -776,6 +801,127 @@ $("ff-limit-set").addEventListener("click", async () => {
   catch (e) { ffMsg(e.message, true); }
 });
 
+// ── schedules ──
+// When a download may run: 48 half hours painted on a 24 h strip, and a delay
+// before it starts. The hours are this browser's; its time zone goes along,
+// since the server's clock can be set to another one.
+const myTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+const hm = i => `${String(Math.floor(i / 2)).padStart(2, "0")}:${i % 2 ? "30" : "00"}`;
+const span = ms => { const m = Math.max(1, Math.round(ms / 60000)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`; };
+function minuteIn(tz) {   // minutes since midnight there
+  const p = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
+  const v = t => +p.find(x => x.type === t).value;
+  return v("hour") * 60 + v("minute");
+}
+function slotText(s) {    // "22:00–07:00, 12:00–14:00"
+  if (!s || !s.includes("0")) return "any time";
+  if (!s.includes("1")) return "never";
+  const out = [];
+  for (let i = 0; i < 48; i++) if (s[i] === "1" && s[(i + 47) % 48] === "0") {
+    let n = i; while (s[n % 48] === "1") n++;
+    out.push(`${hm(i)}–${hm(n % 48)}`);
+  }
+  return out.join(", ");
+}
+const slotCells = (s, tz) => [...s].map(c => `<i class="${c === "1" ? "on" : ""}"></i>`).join("") +
+  `<span class="now" style="left:${(minuteIn(tz) / 14.4).toFixed(2)}%"></span>`;
+function schedLine(g) {
+  const s = g.schedule, wait = g.held === "turn" ? "Waiting while a scheduled download has its hours." : "";
+  if (!s) return wait ? `<div class="facts">${wait}</div>` : "";
+  const bits = [];
+  if (s.slots) bits.push(`Downloads ${slotText(s.slots)} (${s.tz} time)`);
+  if (s.change) {
+    const when = new Date(s.change * 1000), day = when.toDateString() === new Date().toDateString() ? "" : when.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) + " ";
+    bits.push(`${s.open ? "stops" : "starts"} ${day}${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, in ${span(when - Date.now())}`);
+  }
+  if (wait) bits.push(wait);
+  if (!bits.length) return "";
+  const t = bits.join(" · ");
+  return `<div class="facts">${esc(t[0].toUpperCase() + t.slice(1))}</div>` + (s.slots ? `<div class="slots mini" aria-hidden="true">${slotCells(s.slots, s.tz)}</div>` : "");
+}
+// The picker, into el. value() gives what the API takes; null when nothing is limited.
+function schedPicker(el, old) {
+  let slots = (old && old.slots) || "1".repeat(48), delayTouched = false;
+  const tz = (old && old.tz) || myTz, opts = n => Array.from({ length: 48 }, (_, i) => `<option value="${i}" ${i === n ? "selected" : ""}>${hm(i)}</option>`).join("");
+  const left = old && old.after ? Math.max(0, Math.ceil((old.after * 1000 - Date.now()) / 60000)) : 0;
+  el.innerHTML = `<div class="meta">Hours it may download in (${esc(tz)} time). Click or drag to turn half hours on and off.</div>
+    <div class="slots" data-s="strip"></div>
+    <div class="slot-hours">${[0, 3, 6, 9, 12, 15, 18, 21, 24].map(h => `<span>${String(h).padStart(2, "0")}</span>`).join("")}</div>
+    <div class="facts" data-s="text"></div>
+    <div class="row">
+      <label>Only from <select data-s="from">${opts(2)}</select></label> <label>to <select data-s="to">${opts(14)}</select></label>
+      <button class="small" type="button" data-s="set">Set</button>
+      <button class="small" type="button" data-s="all">All day</button>
+      <button class="small" type="button" data-s="none">Clear</button>
+    </div>
+    <div class="row"><label>Start after <input type="number" min="0" max="720" data-s="h" value="${Math.floor(left / 60)}"> h</label>
+      <label><input type="number" min="0" max="59" data-s="m" value="${left % 60}"> min</label>
+      <span class="meta">0 starts as soon as its hours allow</span></div>`;
+  const q = n => el.querySelector(`[data-s="${n}"]`), strip = q("strip");
+  const draw = () => { strip.innerHTML = slotCells(slots, tz); q("text").textContent = slots.includes("1") ? "Downloads: " + slotText(slots) : "Pick at least one half hour."; };
+  const at = e => { const b = strip.getBoundingClientRect(); return Math.min(47, Math.max(0, Math.floor((e.clientX - b.left) / b.width * 48))); };
+  let drag = null;
+  strip.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    const i = at(e);
+    // On a strip that's all on, a first press picks: it starts from empty.
+    const base = slots.includes("0") ? slots : "0".repeat(48);
+    drag = { i, base, to: base[i] === "1" ? "0" : "1" };
+    try { strip.setPointerCapture(e.pointerId); } catch {}
+    move(e);
+  });
+  const move = e => {
+    if (!drag) return;
+    const j = at(e), a = Math.min(drag.i, j), b = Math.max(drag.i, j);
+    slots = [...drag.base].map((c, k) => k >= a && k <= b ? drag.to : c).join("");
+    draw();
+  };
+  strip.addEventListener("pointermove", move);
+  for (const ev of ["pointerup", "pointercancel"]) strip.addEventListener(ev, () => { drag = null; });
+  q("set").onclick = () => {
+    const a = +q("from").value, b = +q("to").value;
+    slots = Array.from({ length: 48 }, (_, i) => (a < b ? i >= a && i < b : a > b ? i >= a || i < b : true) ? "1" : "0").join("");
+    draw();
+  };
+  q("all").onclick = () => { slots = "1".repeat(48); draw(); };
+  q("none").onclick = () => { slots = "0".repeat(48); draw(); };
+  for (const n of ["h", "m"]) q(n).addEventListener("input", () => { delayTouched = true; });
+  draw();
+  return { value: () => {
+    const v = { slots, tz };
+    if (delayTouched || !old) v.delay_minutes = (Number(q("h").value) || 0) * 60 + (Number(q("m").value) || 0);
+    return v;
+  } };
+}
+let ffPicker = null;
+const ffSchedule = () => $("ff-sched-on").checked && ffPicker ? ffPicker.value() : null;
+const ffScheduleOff = () => { $("ff-sched-on").checked = false; $("ff-sched").hidden = true; ffPicker = null; };
+$("ff-sched-on").addEventListener("change", e => {
+  if (!e.target.checked) { ffScheduleOff(); return; }
+  $("ff-sched").hidden = false;
+  ffPicker = schedPicker($("ff-sched"), null);
+});
+let scEdit = null;        // { id, picker } of the download whose schedule is open
+$("ff-games").addEventListener("click", e => {
+  const b = e.target.closest("button[data-sched]"); if (!b) return;
+  const g = ffGames.find(x => x.id === b.dataset.sched); if (!g) return;
+  $("sc-title").textContent = "Schedule: " + (g.title || "Untitled");
+  $("sc-msg").textContent = "";
+  scEdit = { id: g.id, picker: schedPicker($("sc-body"), g.schedule) };
+  $("sc-dlg").showModal();
+});
+async function saveSchedule(schedule) {
+  try {
+    await api("POST", `${FF}/api/downloads/${scEdit.id}/schedule`, { schedule });
+    $("sc-dlg").close();
+    // The server acts on it within a second.
+    setTimeout(loadFitFast, 1200);
+  } catch (e) { $("sc-msg").textContent = e.message; }
+}
+$("sc-save").onclick = () => saveSchedule(scEdit.picker.value());
+$("sc-clear").onclick = () => saveSchedule(null);
+$("sc-close").onclick = () => $("sc-dlg").close();
+
 // The link grabber, as in JDownloader: check what was pasted (name, host, exact
 // size where the host allows, online or not), pick what to fetch, name the
 // package (the folder it lands in), then queue it. "Download now" skips the
@@ -811,7 +957,8 @@ $("ff-download").addEventListener("click", async () => {
   if (!text) { ffMsg("Paste some links first.", true); return; }
   if (ffWhere()) { sendToNode(text, () => { $("ff-text").value = ""; }); return; }
   try {
-    const r = await api("POST", FF + "/api/downloads", { text, ...ffOpts() });
+    const r = await api("POST", FF + "/api/downloads", { text, ...ffOpts(), schedule: ffSchedule() });
+    ffScheduleOff();
     $("ff-text").value = "";
     if (r.job) { ffMsg("Checking the links first; the download starts by itself after."); openGrab(r.job, true); }
     else ffMsg("Queued on the server.");
@@ -850,7 +997,7 @@ async function pollGrab() {
   g.job = j;
   renderGrab();
   if (jobActive(j) || (g.auto && !j.queued && !j.error)) g.timer = setTimeout(pollGrab, 1200);
-  else if (g.auto && j.queued) { ffMsg("Checked and queued: it's downloading below."); loadFitFast(); }
+  else if (g.auto && j.queued) { ffMsg("Checked and queued: it's in the list below."); loadFitFast(); }
 }
 
 function renderGrab() {
@@ -911,7 +1058,8 @@ function renderGrabFoot() {
       return;
     }
     try {
-      await api("POST", FF + "/api/downloads", { job: g.id, sources: startable.map(it => it.source), title, ...ffOpts() });
+      await api("POST", FF + "/api/downloads", { job: g.id, sources: startable.map(it => it.source), title, ...ffOpts(), schedule: ffSchedule() });
+      ffScheduleOff();
       ffMsg(`Queued ${startable.length} file${startable.length === 1 ? "" : "s"}${title ? ` as "${title}"` : ""}.`);
       grab = null; $("ff-linkjob").innerHTML = ""; $("ff-text").value = "";
     } catch (e) { ffMsg(e.message, true); }
@@ -944,6 +1092,7 @@ const ndMission = () => (ndStatus ? ndStatus.nodes : []).filter(n => n.installed
 const ndAway = n => Date.now() / 1000 - n.mission.at > ND_FRESH;
 async function sendToNode(text, done) {
   const name = ffWhere();
+  if ($("ff-sched-on").checked) { ffMsg("Schedules only work for downloads on this server so far. Untick Schedule, or pick this server.", true); return; }
   try {
     await api("POST", `${ND}/api/nodes/${enc(name)}/downloads`, { text, ...ffOpts() });
     done();
@@ -2391,10 +2540,10 @@ function renderOverview() {
       : fdActive() ? "a folder download into this computer" : "Nothing is moving right now."));
   setCount("transfers", moving ? String(moving) : cps.length ? "‖" : "");
 
-  const g = ffGames, busy = g.filter(x => ["downloading", "scraping", "extracting"].includes(x.state)).length;
-  const queued = g.filter(x => x.state === "queued").length, failed = g.filter(x => x.state === "failed").length;
+  const g = ffGames, busy = g.filter(x => !x.held && ["downloading", "scraping", "extracting"].includes(x.state)).length;
+  const queued = g.filter(x => x.held || x.state === "queued").length, failed = g.filter(x => x.state === "failed").length;
   t.push(tile("downloads", "Downloads", ffDown ? "Unavailable" : busy ? `${busy} downloading` : g.length ? "Idle" : "Nothing queued",
-    ffDown ? "FitFast isn't answering." : [ffSpeed ? bytes(ffSpeed) + "/s" : "", queued ? `${queued} queued` : "", g.filter(x => x.state === "done").length + " done",
+    ffDown ? "FitFast isn't answering." : [ffSpeed ? bytes(ffSpeed) + "/s" : "", queued ? `${queued} waiting` : "", g.filter(x => x.state === "done").length + " done",
       failed ? `${failed} failed` : ""].filter(Boolean).join(" · "),
     failed ? `<span class="badge s-bad">${failed} failed</span>` : ""));
   setCount("downloads", failed ? String(failed) : busy ? String(busy) : "", failed ? "bad" : "");

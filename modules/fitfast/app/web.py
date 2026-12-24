@@ -42,6 +42,7 @@ from pathlib import Path
 from .bootstrap import browser_ready, browser_staleness_warning, install_in_subprocess
 from .config import APP_VERSION
 from .log import get_logger, setup_logging
+from . import schedule
 from .pages import PageError, grab
 from .resolve_proc import SubprocessResolver
 from .hosts import HOSTS, host_for, probe
@@ -408,7 +409,7 @@ def _autostart(job: Job) -> None:
                            names={it.source: it.filename for it in items},
                            mirrors={it.source: it.mirrors for it in items if it.mirrors},
                            reverse=bool(opts.get("reverse", False)),
-                           with_updates=bool(opts.get("updates", True)))
+                           with_updates=bool(opts.get("updates", True)), sched=opts.get("schedule"))
     except ValueError as e:
         with job.lock:
             job.error = str(e)
@@ -513,7 +514,7 @@ def load_password() -> str:
 
 MANAGER = None          # app.manager.Manager, when started with --root
 BROWSER = {"installing": False, "status": "", "error": None}
-_DL_PATH = re.compile(r"^/api/downloads/([A-Za-z0-9_-]{6,40})(?:/(pause|resume|retry|check|update))?$")
+_DL_PATH = re.compile(r"^/api/downloads/([A-Za-z0-9_-]{6,40})(?:/(pause|resume|retry|check|update|schedule))?$")
 
 
 def _install_browser() -> None:
@@ -688,6 +689,10 @@ class Handler(BaseHTTPRequestHandler):
             delete = _flag(data, "delete_archives", False)
             reverse = _flag(data, "reverse", False)   # from the last part back
             with_updates = _flag(data, "updates", True)
+            try:                       # a delay counts from now, not from when the links are checked
+                sched = schedule.clean(data.get("schedule"))
+            except ValueError as e:
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
             title, names, mirrors = None, None, None
             updates, release = None, None
             if data.get("job"):
@@ -726,7 +731,7 @@ class Handler(BaseHTTPRequestHandler):
                     # from them, which is the folder it lands in.
                     job = Job(text)
                     job.autostart = {"extract": extract, "delete_archives": delete, "reverse": reverse,
-                                     "updates": with_updates}
+                                     "updates": with_updates, "schedule": sched}
                     try:
                         self._start_job(job)
                     except BusyError as e:
@@ -735,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 game = MANAGER.add(page, links, extract, delete, title, names=names, mirrors=mirrors,
                                    reverse=reverse, updates=updates, with_updates=with_updates,
-                                   release=release)
+                                   release=release, sched=sched)
             except ValueError as e:
                 return self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(e)})
             get_logger().info("web: download %s queued by %s", game.id, self.client_address[0])
@@ -755,6 +760,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(HTTPStatus.NOT_FOUND, {"error": "no such download"})
         if action == "update":
             return self._post_update(gid, data)
+        if action == "schedule":
+            try:
+                ok = MANAGER.set_schedule(gid, data.get("schedule"))
+            except ValueError as e:
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            if not ok:
+                return self._json(HTTPStatus.CONFLICT, {"error": "it's finished: nothing left to schedule"})
+            get_logger().info("web: download %s: schedule changed by %s", gid, self.client_address[0])
+            return self._json(HTTPStatus.OK, {"ok": True})
         if action == "check":
             if not MANAGER.check(gid):
                 return self._json(HTTPStatus.CONFLICT, {"error": "it has no FitGirl page, or it's being checked"})
