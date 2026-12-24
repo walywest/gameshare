@@ -27,6 +27,7 @@ modules/fitfast/   FitFast downloader (Python), imported with git subtree (histo
   app/manager.py   headless server-side download engine (queue, aria2, retries, extract)
   app/hosts.py     one plugin per file host (FuckingFast, BuzzHeavier, DataNodes, Pixeldrain): fast resolve, browser steps
   app/scraper.py   FitGirl pages: FuckingFast and DataNodes links, paired by file name (pair_mirrors); game updates (parse_updates)
+  app/pages.py     link grabber for any web page: plain fetch, public addresses only, no site-specific code
   app/resolver.py  shared: errors, curl_cffi session, filename helpers, the Camoufox driver
   app/web.py       HTTP API: /api/status, /api/downloads*, /api/jobs* (link grabber / check)
   app/tui.py       LEGACY Textual UI. Kept for reference; nothing runs it. Don't extend it

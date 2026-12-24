@@ -3,6 +3,7 @@ import unittest
 from unittest import mock
 
 from app import hosts as H
+from app import pages as P
 from app import web as W
 from app.resolver import DeadLinkError, ResolveError
 
@@ -214,6 +215,50 @@ class ParseInput(unittest.TestCase):
             W.parse_input("https://gofile.io/d/abc https://mega.nz/file/x")
         self.assertIn("gofile.io", str(cm.exception))
         self.assertIn("BuzzHeavier", str(cm.exception))
+
+
+class PageGrabber(unittest.TestCase):
+    HTML = """<a href="https://pixeldrain.com/u/AbCd1234">one</a> <a href="https://example.org/about">x</a>
+      <a href="https://pixeldrain.com/u/AbCd1234">again</a>
+      <div data-links='[{"u": "https://bzzhr.to/aaaaaaaaaa01", "n": 1}]'
+           data-more="[{&quot;u&quot;: &quot;https://pixeldrain.com/u/EfGh5678&quot;}]"></div>
+      <script>var x = {"u":"https:\\/\\/datanodes.to\\/xvlmiva4n5bf\\/Tool.rar"};</script>"""
+    LINKS = ["https://pixeldrain.com/u/AbCd1234", "https://bzzhr.to/aaaaaaaaaa01",
+             "https://pixeldrain.com/u/EfGh5678", "https://datanodes.to/xvlmiva4n5bf/Tool.rar"]
+
+    def run_job(self, text):
+        job = W.Job(text)
+        with mock.patch.object(W, "_submit"):
+            W.run_job(job)
+        return job
+
+    def test_links_in(self):
+        self.assertEqual(P.links_in(self.HTML), self.LINKS)
+
+    def test_job_reads_the_page(self):
+        with mock.patch.object(P, "fetch", return_value=self.HTML) as f:
+            job = self.run_job("https://example.org/tools")
+        f.assert_called_once_with("https://example.org/tools")
+        self.assertEqual([it.source for it in job.items], self.LINKS)
+
+    def test_direct_links_fetch_no_page(self):
+        with mock.patch.object(P, "fetch") as f:
+            self.run_job("https://example.org/tools https://pixeldrain.com/u/AbCd1234")
+        f.assert_not_called()
+
+    def test_empty_page_says_so(self):
+        with mock.patch.object(P, "fetch", return_value="<p>nothing</p>"):
+            job = self.run_job("https://example.org/tools")
+        self.assertEqual(job.phase, "failed")
+        self.assertIn("Pixeldrain", job.error)
+
+    def test_private_addresses_are_refused(self):
+        for u in ("http://127.0.0.1:8787/", "http://192.168.1.1/", "http://[::1]/", "http://169.254.1.1/",
+                  "file:///etc/passwd"):
+            with self.assertRaises(P.PageError, msg=u):
+                P.fetch(u)
+        with self.assertRaises(P.PageError):      # nor through a redirect
+            P._Redirects().redirect_request(mock.Mock(), None, 302, "", {}, "http://192.168.1.1/")
 
 
 class CheckThenQueue(unittest.TestCase):

@@ -42,6 +42,7 @@ from pathlib import Path
 from .bootstrap import browser_ready, browser_staleness_warning, install_in_subprocess
 from .config import APP_VERSION
 from .log import get_logger, setup_logging
+from .pages import PageError, grab
 from .resolve_proc import SubprocessResolver
 from .hosts import HOSTS, host_for, probe
 from .resolver import (DeadLinkError, ResolveError, common_folder_name, fast_resolve,
@@ -58,6 +59,7 @@ ENV_FILES = (MODULE_DIR / ".env", MODULE_DIR.parent.parent / ".env")
 
 MAX_BODY = 256 * 1024
 MAX_LINKS = 400
+MAX_PAGES = 5                # web pages one link check reads
 MAX_ACTIVE_JOBS = 3          # queued/running jobs at once, across all users
 MAX_STORED_JOBS = 30
 JOB_TTL_S = 6 * 3600
@@ -213,6 +215,14 @@ class InputError(Exception):
     pass
 
 
+class NoLinksError(InputError):
+    """No supported link in the text, but these URLs may be pages listing some."""
+
+    def __init__(self, message: str, pages: list[str]) -> None:
+        super().__init__(message)
+        self.pages = pages
+
+
 JOBS = JobStore()
 
 
@@ -244,10 +254,33 @@ def parse_input(text: str) -> tuple[str | None, list[str], list[str]]:
             links.append(u)
     if not links:
         found = f" (found {', '.join(ignored[:6])})" if ignored else ""
-        raise InputError(f"no links from a supported host{found}. Supported: FitGirl pages, {HOST_LABELS}")
+        raise NoLinksError(f"no links from a supported host{found}. Supported: FitGirl pages, {HOST_LABELS}",
+                           list(dict.fromkeys(urls)))
     if len(links) > MAX_LINKS:
         raise InputError(f"too many links ({len(links)}); max is {MAX_LINKS}")
     return None, links, ignored
+
+
+def _grab_pages(job: Job, none: NoLinksError) -> list[str]:
+    """The supported links on the pasted pages. Raises InputError when there are none."""
+    if len(none.pages) > MAX_PAGES:
+        raise InputError(f"{none}. Paste at most {MAX_PAGES} pages at a time")
+    with job.lock:
+        job.phase = "scraping"
+    links, errors = {}, []
+    for url in none.pages:
+        if job.cancelled:
+            return []
+        try:
+            for l in grab(url):
+                links.setdefault(l.split("#", 1)[0].rstrip("/"), l)
+        except PageError as e:
+            errors.append(str(e))
+    if not links:
+        raise InputError("; ".join(errors) or f"no links from a supported host on that page. Supported: {HOST_LABELS}")
+    if len(links) > MAX_LINKS:
+        raise InputError(f"too many links on that page ({len(links)}); max is {MAX_LINKS}")
+    return list(links.values())
 
 
 def _scrape(job: Job, page_url: str) -> list[str] | None:
@@ -397,7 +430,10 @@ def _submit(job: Job, items: list[Item]) -> None:
 def run_job(job: Job) -> None:
     log = get_logger()
     try:
-        page_url, links, ignored = parse_input(job.text)
+        try:
+            page_url, links, ignored = parse_input(job.text)
+        except NoLinksError as e:
+            page_url, links, ignored = None, _grab_pages(job, e), []
         with job.lock:
             job.ignored = ignored
         if page_url:
@@ -673,6 +709,10 @@ class Handler(BaseHTTPRequestHandler):
                 text = str(data.get("text", ""))
                 try:
                     page, links, _ = parse_input(text)
+                except NoLinksError as e:
+                    # A page can list anything, so what's on it is picked by hand.
+                    return self._json(HTTPStatus.BAD_REQUEST, {
+                        "error": f"{e}. If that's a web page, use Check links and pick from what's on it"})
                 except InputError as e:
                     return self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
                 if not page:
