@@ -651,7 +651,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             text = str(data.get("text", ""))
             try:
-                parse_input(text)  # fail fast on obviously bad input
+                try:
+                    parse_input(text)  # fail fast on obviously bad input
+                except NoLinksError:
+                    pass               # maybe a web page: the job reads it
                 job = self._start_job(Job(text))
             except InputError as e:
                 return self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})

@@ -241,6 +241,45 @@ class PageGrabber(unittest.TestCase):
         f.assert_called_once_with("https://example.org/tools")
         self.assertEqual([it.source for it in job.items], self.LINKS)
 
+    def test_through_the_api(self):
+        """What Check links and Download now send, over HTTP."""
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), W.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        def post(path):
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}{path}",
+                                         json.dumps({"text": "https://example.org/tools"}).encode(),
+                                         {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.load(r)
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.load(e)
+
+        started = threading.Event()
+        with mock.patch.object(W.Handler, "open_access", True, create=True), \
+                mock.patch.object(P, "fetch", return_value=self.HTML), \
+                mock.patch.object(W, "MANAGER", mock.Mock()) as manager, \
+                mock.patch.object(W, "_submit", side_effect=lambda *a: started.set()):
+            code, d = post("/api/jobs")
+            self.assertEqual(code, 201, d)
+            self.assertTrue(started.wait(5))
+            job = W.JOBS.get(d["id"])
+            self.assertEqual([it.source for it in job.items], self.LINKS)
+            job.cancel()
+            code, d = post("/api/downloads")       # never everything on a page
+            self.assertEqual(code, 400)
+            self.assertIn("Check links", d["error"])
+            manager.add.assert_not_called()
+
     def test_direct_links_fetch_no_page(self):
         with mock.patch.object(P, "fetch") as f:
             self.run_job("https://example.org/tools https://pixeldrain.com/u/AbCd1234")
