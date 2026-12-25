@@ -4,8 +4,8 @@ A schedule is ``{"slots", "tz", "after"}``:
 
 - ``slots``: 48 characters, one per half hour from 00:00, "1" where the
   download may run. "" is any time.
-- ``tz``: the IANA time zone the hours were picked in. The server's own clock
-  can be in another zone than the person's, so it's never assumed.
+- ``tz``: the IANA time zone of the hours: the homelab's, ``TZ_NAME``
+  (FITFAST_TZ in homelab.json), whatever the browser is set to.
 - ``after``: epoch seconds before which it doesn't start, or None.
 
 Hours are wall-clock ones: 01:00-07:00 stays that across a daylight saving
@@ -13,11 +13,13 @@ change.
 """
 from __future__ import annotations
 
+import os
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 SLOTS = 48
+TZ_NAME = os.environ.get("FITFAST_TZ") or "Africa/Casablanca"
 MAX_DELAY_MIN = 30 * 24 * 60
 _STEP = 900              # every zone's offset is a multiple of 15 min, so slots start on one
 
@@ -38,7 +40,7 @@ def clean(data, old: dict | None = None, now: float | None = None) -> dict | Non
         raise ValueError("pick at least one half hour for the download to run in")
     if "0" not in slots:
         slots = ""
-    tz = str(data.get("tz") or "UTC")
+    tz = str(data.get("tz") or TZ_NAME)
     try:
         ZoneInfo(tz)
     except Exception as e:
@@ -65,6 +67,17 @@ def load(data) -> dict | None:
     return s
 
 
+def clock(now: float, tz: str = "") -> datetime:
+    return datetime.fromtimestamp(now, ZoneInfo(tz or TZ_NAME))
+
+
+def label(t: float, now: float, tz: str = "") -> str:
+    """"06:00", or "Sat 26 Dec 06:00" on another day. Made here because a
+    browser's time zone data can be older than the server's."""
+    at = clock(t, tz)
+    return at.strftime("%H:%M" if at.date() == clock(now, tz).date() else "%a %-d %b %H:%M")
+
+
 def is_open(s: dict | None, now: float) -> bool:
     if not s:
         return True
@@ -72,7 +85,7 @@ def is_open(s: dict | None, now: float) -> bool:
         return False
     if not s["slots"]:
         return True
-    t = datetime.fromtimestamp(now, ZoneInfo(s["tz"]))
+    t = clock(now, s["tz"])
     return s["slots"][t.hour * 2 + t.minute // 30] == "1"
 
 

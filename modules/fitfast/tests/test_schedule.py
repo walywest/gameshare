@@ -59,6 +59,14 @@ class Hours(unittest.TestCase):
         self.assertEqual(S.clean(NIGHT, s)["after"], s["after"])            # an edit keeps it...
         self.assertIsNone(S.clean({**NIGHT, "delay_minutes": 0}, s)["after"])   # ...unless told
 
+    def test_casablanca_unless_told(self):
+        s = S.clean({"slots": NIGHT["slots"]})
+        self.assertEqual(s["tz"], "Africa/Casablanca")
+        self.assertTrue(S.is_open(s, at(2026, 12, 25, 22, 0, "Africa/Casablanca")))
+        now = at(2026, 12, 25, 12)
+        self.assertEqual(S.label(at(2026, 12, 25, 22), now, PARIS), "22:00")
+        self.assertEqual(S.label(at(2026, 12, 26, 7), now, PARIS), "Sat 26 Dec 07:00")
+
     def test_clean(self):
         self.assertIsNone(S.clean(None))
         self.assertIsNone(S.clean({"slots": "1" * 48, "tz": PARIS}))

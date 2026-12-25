@@ -4,7 +4,7 @@
       "title": "FitFast downloader",
       "dir": "modules/fitfast",
       "run": ["python", "fitfast_web.py", "--host", "127.0.0.1", "--port", "8787"],
-      "env": { "FITFAST_ROOT": "${ROOT}", "PYTHONUNBUFFERED": "1" },
+      "env": { "FITFAST_ROOT": "${ROOT}", "FITFAST_TZ": "Africa/Casablanca", "PYTHONUNBUFFERED": "1" },
       "devenv": true,
       "port": 8787,
       "health": "/api/status",

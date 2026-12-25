@@ -27,7 +27,7 @@ modules/fitfast/   FitFast downloader (Python), imported with git subtree (histo
   app/manager.py   headless server-side download engine (queue, aria2, retries, extract)
   app/hosts.py     one plugin per file host (FuckingFast, BuzzHeavier, DataNodes, Pixeldrain): fast resolve, browser steps
   app/scraper.py   FitGirl pages: FuckingFast and DataNodes links, paired by file name (pair_mirrors); game updates (parse_updates)
-  app/schedule.py  when a download may run: half-hour slots in the picker's time zone, a start time
+  app/schedule.py  when a download may run: half-hour slots in Casablanca time, a start time
   app/pages.py     link grabber for any web page: plain fetch, public addresses only, no site-specific code
   app/resolver.py  shared: errors, curl_cffi session, filename helpers, the Camoufox driver
   app/web.py       HTTP API: /api/status, /api/downloads*, /api/jobs* (link grabber / check)
@@ -123,8 +123,8 @@ Git auth comes from `GIT_PASS` in `.env` (repo root or `server/`), fed through a
   - **From the last file** (`reverse` on `POST /api/downloads`, the page's checkbox; 2026-12-04): parts go to the resolver, and so to aria2, from the last one back. It's for splitting a package with a follower on a mission: it starts from the first part away from home, the master from the last, and the halves meet. Saved in the queue and carried to a follower's inbox.
   - **Schedules** (2026-12-25, owner's ask): `Game.schedule` is `{slots, tz, after}` (`schedule.py`). `_apply_schedules` runs each tick and sets `Game.held`: `schedule` (outside its hours) or `turn` (another, scheduled game has its hours, so it goes first).
     - A hold pauses the game's aria2 downloads but leaves `state` alone, so it never mixes with a pause by hand. Links that expired meanwhile fail once and are resolved again.
-    - The hours carry the browser's time zone: the box runs on Africa/Casablanca, the owner's PC on Europe/Paris. Never use the server's local time.
-    - `POST /api/downloads` takes `schedule: {slots, tz, delay_minutes}`; `POST /api/downloads/<id>/schedule {schedule}` changes it (null: any time). Followers don't get schedules: their inbox and `watch.sh` don't carry them.
+    - Hours are Casablanca time (`FITFAST_TZ` in `homelab.json`), whatever the browser is set to: the owner's PC runs on Europe/Paris and they don't want that. The server sends the clock and the labels, since browsers can have older time zone data.
+    - `POST /api/downloads` takes `schedule: {slots, delay_minutes}`; `POST /api/downloads/<id>/schedule {schedule}` changes it (null: any time). Followers don't get schedules: their inbox and `watch.sh` don't carry them.
     - Tests: `tests/test_schedule.py`, with a clock the test moves.
   - **Link grabber:** a job (`/api/jobs`) resolves each link and, for hosts with `probe`, asks for one byte to learn the exact size. `POST /api/downloads` with `job`, `sources` and `title` queues the picked links as a package; with `text` of links that carry no filenames, it runs a job with `autostart` and queues once checked.
   - **Game updates** (2026-12-12): `scraper.parse_updates` reads each `<h3>Game Updates…` box (the div after it; the "Discussion" link below isn't an update) into entries `{key, name, source, join, direct, links, set}`. Their links never become repack parts, nor do those of boxes inside an `su-spoiler` (an older build), which aren't kept. `direct` entries (a host with a plugin) are one archive set each; the rest are one protector link each plus their "| FC Mirror" copies.

@@ -190,8 +190,11 @@ class Game:
         if not self.schedule:
             return None
         now = time.time()
-        return {**self.schedule, "open": schedule.is_open(self.schedule, now),
-                "change": schedule.next_change(self.schedule, now)}
+        change, tz = schedule.next_change(self.schedule, now), self.schedule["tz"]
+        at = schedule.clock(now, tz)
+        return {**self.schedule, "open": schedule.is_open(self.schedule, now), "change": change,
+                "change_label": schedule.label(change, now, tz) if change else "",
+                "change_in": change - now if change else None, "minute": at.hour * 60 + at.minute}
 
     def saved(self) -> dict:
         state = self.state
@@ -387,7 +390,9 @@ class Manager:
     def snapshot(self) -> dict:
         with self.lock:
             games = [g.view() for g in self.games]
+            at = schedule.clock(time.time())
             return {"games": games, "limit_mbps": self.limit_mbps,
+                    "tz": schedule.TZ_NAME, "minute": at.hour * 60 + at.minute,
                     "speed": sum(g["speed"] for g in games),
                     "aria2": self.downloader is not None}
 
