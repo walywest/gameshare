@@ -194,6 +194,25 @@ class Scheduled(unittest.TestCase):
         self.clock.set(at(2026, 12, 27, 23))
         self.until(g, "active", "active")
 
+    def test_picking_hours_ends_a_pause(self):
+        """Seen live 2026-12-25: hours set on a paused download, which then never started."""
+        g = self.add(sched=None)
+        self.until(g, "active", "active")
+        self.assertTrue(self.m.pause(g.id))
+        time.sleep(0.1)
+        self.assertTrue(self.m.set_schedule(g.id, NIGHT))           # noon: it waits, without a blip
+        self.assertEqual((g.state, self.states(g)), ("downloading", ["paused"] * 2))
+        time.sleep(0.15)
+        self.assertEqual(self.states(g), ["paused"] * 2)
+        self.clock.set(at(2026, 12, 25, 22))
+        self.until(g, "active", "active")
+        self.assertTrue(self.m.pause(g.id))
+        self.assertTrue(self.m.set_schedule(g.id, NIGHT))           # inside its hours: at once
+        self.until(g, "active", "active")
+        self.assertTrue(self.m.pause(g.id))
+        self.assertTrue(self.m.set_schedule(g.id, None))            # "start now" means it
+        self.until(g, "active", "active")
+
     def test_takes_the_turn_when_its_hours_open(self):
         big, night = self.add(OTHER, None), self.add()
         self.until(big, "active", "active")

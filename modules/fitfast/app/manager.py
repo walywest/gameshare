@@ -476,14 +476,21 @@ class Manager:
 
     def set_schedule(self, gid: str, data) -> bool:
         """Change when a game may download; None is any time. The next tick
-        acts on it. Raises ValueError for a schedule that isn't valid."""
+        acts on it. It also ends a pause made by hand: whoever picks the hours
+        wants it to run in them. Raises ValueError for a schedule that isn't valid."""
         with self.lock:
             g = self.get(gid)
             if g is None or g.state in ("done", "failed"):
                 return False
             g.schedule = schedule.clean(data, g.schedule)
+            paused = g.state == "paused"
+            if paused and not schedule.is_open(g.schedule, time.time()):
+                # Held from here on, so resuming doesn't start aria2 until the next tick.
+                g.held, g.hold_applied = "schedule", True
             self._changed()
-            return True
+        if paused:
+            self.resume(gid)
+        return True
 
     def _apply_schedules(self) -> None:
         """Hold the games that may not download now, and let go of the others.
